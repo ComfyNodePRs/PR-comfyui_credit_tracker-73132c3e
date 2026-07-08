@@ -1,11 +1,44 @@
 {
-  "row_count": 182,
+  "row_count": 213,
   "rows": [
+    {
+      "provider": "Anthropic",
+      "class_name": "ClaudeNode",
+      "node_id": "ClaudeNode",
+      "display_name": "Anthropic Claude",
+      "module": "nodes_anthropic.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "BFL",
+      "class_name": "Flux2ImageNode",
+      "node_id": "Flux2ImageNode",
+      "display_name": "Flux.2 Image",
+      "module": "nodes_bfl.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
     {
       "provider": "BFL",
       "class_name": "Flux2ProImageNode",
       "node_id": "Flux2ProImageNode",
       "display_name": "Flux.2 [pro] Image",
+      "module": "nodes_bfl.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "BFL",
+      "class_name": "FluxEraseNode",
+      "node_id": "FluxEraseNode",
+      "display_name": "Flux Erase Image",
       "module": "nodes_bfl.py",
       "has_price_badge": true,
       "has_price_extractor": true,
@@ -57,6 +90,39 @@
       "fixed_suffix": ""
     },
     {
+      "provider": "BFL",
+      "class_name": "FluxVTONode",
+      "node_id": "FluxVTONode",
+      "display_name": "Flux Virtual Try-On",
+      "module": "nodes_bfl.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Beeble",
+      "class_name": "BeebleSwitchXImageEdit",
+      "node_id": "BeebleSwitchXImageEdit",
+      "display_name": "Beeble SwitchX Image Edit",
+      "module": "nodes_beeble.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Beeble",
+      "class_name": "BeebleSwitchXVideoEdit",
+      "node_id": "BeebleSwitchXVideoEdit",
+      "display_name": "Beeble SwitchX Video Edit",
+      "module": "nodes_beeble.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
       "provider": "Bria",
       "class_name": "BriaImageEditNode",
       "node_id": "BriaImageEditNode",
@@ -86,7 +152,40 @@
       "module": "nodes_bria.py",
       "has_price_badge": true,
       "has_price_extractor": false,
-      "fixed_usd": 0.14,
+      "fixed_usd": 0.0042,
+      "fixed_suffix": "/second"
+    },
+    {
+      "provider": "Bria",
+      "class_name": "BriaTransparentVideoBackground",
+      "node_id": "BriaTransparentVideoBackground",
+      "display_name": "Bria Remove Video Background (Transparent)",
+      "module": "nodes_bria.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0042,
+      "fixed_suffix": "/second"
+    },
+    {
+      "provider": "Bria",
+      "class_name": "BriaVideoGreenScreen",
+      "node_id": "BriaVideoGreenScreen",
+      "display_name": "Bria Video Green Screen",
+      "module": "nodes_bria.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0042,
+      "fixed_suffix": "/second"
+    },
+    {
+      "provider": "Bria",
+      "class_name": "BriaVideoReplaceBackground",
+      "node_id": "BriaVideoReplaceBackground",
+      "display_name": "Bria Video Replace Background",
+      "module": "nodes_bria.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0042,
       "fixed_suffix": "/second"
     },
     {
@@ -201,12 +300,34 @@
     },
     {
       "provider": "ByteDance",
+      "class_name": "ByteDanceSeedreamNodeV2",
+      "node_id": "ByteDanceSeedreamNodeV2",
+      "display_name": "ByteDance Seedream 4.5 & 5.0",
+      "module": "nodes_bytedance.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "ByteDance",
       "class_name": "ByteDanceTextToVideoNode",
       "node_id": "ByteDanceTextToVideoNode",
       "display_name": "ByteDance Text to Video",
       "module": "nodes_bytedance.py",
       "has_price_badge": true,
       "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Bytedance Llm",
+      "class_name": "ByteDanceSeedNode",
+      "node_id": "ByteDanceSeedNode",
+      "display_name": "ByteDance Seed",
+      "module": "nodes_bytedance_llm.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
       "fixed_usd": 0.0,
       "fixed_suffix": ""
     },
@@ -322,8 +443,30 @@
     },
     {
       "provider": "Google",
+      "class_name": "GeminiNanoBanana2V2",
+      "node_id": "GeminiNanoBanana2V2",
+      "display_name": "Nano Banana 2",
+      "module": "nodes_gemini.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Google",
       "class_name": "GeminiNode",
       "node_id": "GeminiNode",
+      "display_name": "Google Gemini",
+      "module": "nodes_gemini.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Google",
+      "class_name": "GeminiNodeV2",
+      "node_id": "GeminiNodeV2",
       "display_name": "Google Gemini",
       "module": "nodes_gemini.py",
       "has_price_badge": true,
@@ -368,6 +511,17 @@
       "provider": "Grok",
       "class_name": "GrokImageEditNode",
       "node_id": "GrokImageEditNode",
+      "display_name": "Grok Image Edit",
+      "module": "nodes_grok.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Grok",
+      "class_name": "GrokImageEditNodeV2",
+      "node_id": "GrokImageEditNodeV2",
       "display_name": "Grok Image Edit",
       "module": "nodes_grok.py",
       "has_price_badge": true,
@@ -545,6 +699,17 @@
       "class_name": "IdeogramV3",
       "node_id": "IdeogramV3",
       "display_name": "Ideogram V3",
+      "module": "nodes_ideogram.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Ideogram",
+      "class_name": "IdeogramV4",
+      "node_id": "IdeogramV4",
+      "display_name": "Ideogram V4",
       "module": "nodes_ideogram.py",
       "has_price_badge": true,
       "has_price_extractor": false,
@@ -816,6 +981,17 @@
       "fixed_suffix": ""
     },
     {
+      "provider": "Krea",
+      "class_name": "Krea2ImageNode",
+      "node_id": "Krea2ImageNode",
+      "display_name": "Krea 2 Image",
+      "module": "nodes_krea.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
       "provider": "LTXV",
       "class_name": "ImageToVideoNode",
       "node_id": "LtxvApiImageToVideo",
@@ -832,6 +1008,17 @@
       "node_id": "LtxvApiTextToVideo",
       "display_name": "LTXV Text To Video",
       "module": "nodes_ltxv.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaImageEditNode",
+      "node_id": "LumaImageEditNode2",
+      "display_name": "Luma UNI-1 Image Edit",
+      "module": "nodes_luma.py",
       "has_price_badge": true,
       "has_price_extractor": false,
       "fixed_usd": 0.0,
@@ -861,9 +1048,86 @@
     },
     {
       "provider": "Luma",
+      "class_name": "LumaImageNode",
+      "node_id": "LumaImageNode2",
+      "display_name": "Luma UNI-1 Image",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
       "class_name": "LumaImageToVideoGenerationNode",
       "node_id": "LumaImageToVideoNode",
       "display_name": "Luma Image to Video",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaRay32ExtendVideoNode",
+      "node_id": "LumaRay32ExtendVideoNode",
+      "display_name": "Luma Ray 3.2 Extend Video",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaRay32ImageToVideoNode",
+      "node_id": "LumaRay32ImageToVideoNode",
+      "display_name": "Luma Ray 3.2 Image to Video",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaRay32KeyframesToVideoNode",
+      "node_id": "LumaRay32KeyframesToVideoNode",
+      "display_name": "Luma Ray 3.2 Keyframes to Video",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaRay32TextToVideoNode",
+      "node_id": "LumaRay32TextToVideoNode",
+      "display_name": "Luma Ray 3.2 Text to Video",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaRay32VideoEditNode",
+      "node_id": "LumaRay32VideoEditNode",
+      "display_name": "Luma Ray 3.2 Video Edit",
+      "module": "nodes_luma.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Luma",
+      "class_name": "LumaRay32VideoReframeNode",
+      "node_id": "LumaRay32VideoReframeNode",
+      "display_name": "Luma Ray 3.2 Video Reframe",
       "module": "nodes_luma.py",
       "has_price_badge": true,
       "has_price_extractor": false,
@@ -1058,39 +1322,6 @@
       "fixed_suffix": ""
     },
     {
-      "provider": "Moonvalley",
-      "class_name": "MoonvalleyImg2VideoNode",
-      "node_id": "MoonvalleyImg2VideoNode",
-      "display_name": "Moonvalley Marey Image to Video",
-      "module": "nodes_moonvalley.py",
-      "has_price_badge": true,
-      "has_price_extractor": false,
-      "fixed_usd": 1.5,
-      "fixed_suffix": ""
-    },
-    {
-      "provider": "Moonvalley",
-      "class_name": "MoonvalleyTxt2VideoNode",
-      "node_id": "MoonvalleyTxt2VideoNode",
-      "display_name": "Moonvalley Marey Text to Video",
-      "module": "nodes_moonvalley.py",
-      "has_price_badge": true,
-      "has_price_extractor": false,
-      "fixed_usd": 1.5,
-      "fixed_suffix": ""
-    },
-    {
-      "provider": "Moonvalley",
-      "class_name": "MoonvalleyVideo2VideoNode",
-      "node_id": "MoonvalleyVideo2VideoNode",
-      "display_name": "Moonvalley Marey Video to Video",
-      "module": "nodes_moonvalley.py",
-      "has_price_badge": true,
-      "has_price_extractor": false,
-      "fixed_usd": 2.25,
-      "fixed_suffix": ""
-    },
-    {
       "provider": "OpenAI",
       "class_name": "OpenAIChatNode",
       "node_id": "OpenAIChatNode",
@@ -1136,12 +1367,34 @@
     },
     {
       "provider": "OpenAI",
+      "class_name": "OpenAIGPTImageNodeV2",
+      "node_id": "OpenAIGPTImageNodeV2",
+      "display_name": "OpenAI GPT Image 2",
+      "module": "nodes_openai.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "OpenAI",
       "class_name": "OpenAIVideoSora2",
       "node_id": "OpenAIVideoSora2",
-      "display_name": "OpenAI Sora - Video (Deprecated)",
+      "display_name": "OpenAI Sora - Video (DEPRECATED)",
       "module": "nodes_sora.py",
       "has_price_badge": true,
       "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Openrouter",
+      "class_name": "OpenRouterLLMNode",
+      "node_id": "OpenRouterLLMNode",
+      "display_name": "OpenRouter LLM",
+      "module": "nodes_openrouter.py",
+      "has_price_badge": true,
+      "has_price_extractor": true,
       "fixed_usd": 0.0,
       "fixed_suffix": ""
     },
@@ -1389,6 +1642,28 @@
     },
     {
       "provider": "Rodin",
+      "class_name": "Rodin3D_Gen25_Image",
+      "node_id": "Rodin3D_Gen25_Image",
+      "display_name": "Rodin 3D Gen-2.5 - Image to 3D",
+      "module": "nodes_rodin.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Rodin",
+      "class_name": "Rodin3D_Gen25_Text",
+      "node_id": "Rodin3D_Gen25_Text",
+      "display_name": "Rodin 3D Gen-2.5 - Text to 3D",
+      "module": "nodes_rodin.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Rodin",
       "class_name": "Rodin3D_Regular",
       "node_id": "Rodin3D_Regular",
       "display_name": "Rodin 3D Generate - Regular Generate",
@@ -1419,6 +1694,17 @@
       "has_price_extractor": false,
       "fixed_usd": 0.4,
       "fixed_suffix": ""
+    },
+    {
+      "provider": "Runway",
+      "class_name": "RunwayAleph2VideoToVideoNode",
+      "node_id": "RunwayAleph2VideoToVideoNode",
+      "display_name": "Runway Aleph2 Video to Video",
+      "module": "nodes_runway.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.4004,
+      "fixed_suffix": "/second"
     },
     {
       "provider": "Runway",
@@ -1472,7 +1758,7 @@
       "module": "nodes_sonilo.py",
       "has_price_badge": true,
       "has_price_extractor": false,
-      "fixed_usd": 0.0,
+      "fixed_usd": 0.0025,
       "fixed_suffix": ""
     },
     {
@@ -1589,9 +1875,20 @@
       "provider": "Topaz",
       "class_name": "TopazVideoEnhance",
       "node_id": "TopazVideoEnhance",
-      "display_name": "Topaz Video Enhance",
+      "display_name": "Topaz Video Enhance (Legacy)",
       "module": "nodes_topaz.py",
       "has_price_badge": false,
+      "has_price_extractor": true,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Topaz",
+      "class_name": "TopazVideoEnhanceV2",
+      "node_id": "TopazVideoEnhanceV2",
+      "display_name": "Topaz Video Enhance",
+      "module": "nodes_topaz.py",
+      "has_price_badge": true,
       "has_price_extractor": true,
       "fixed_usd": 0.0,
       "fixed_suffix": ""
@@ -1620,9 +1917,53 @@
     },
     {
       "provider": "Tripo",
+      "class_name": "TripoImportModelNode",
+      "node_id": "TripoImportModelNode",
+      "display_name": "Tripo: Import Model",
+      "module": "nodes_tripo.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Tripo",
       "class_name": "TripoMultiviewToModelNode",
       "node_id": "TripoMultiviewToModelNode",
       "display_name": "Tripo: Multiview to Model",
+      "module": "nodes_tripo.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Tripo",
+      "class_name": "TripoP1ImageToModelNode",
+      "node_id": "TripoP1ImageToModelNode",
+      "display_name": "Tripo P1: Image to Model",
+      "module": "nodes_tripo.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Tripo",
+      "class_name": "TripoP1MultiviewToModelNode",
+      "node_id": "TripoP1MultiviewToModelNode",
+      "display_name": "Tripo P1: Multiview to Model",
+      "module": "nodes_tripo.py",
+      "has_price_badge": true,
+      "has_price_extractor": false,
+      "fixed_usd": 0.0,
+      "fixed_suffix": ""
+    },
+    {
+      "provider": "Tripo",
+      "class_name": "TripoP1TextToModelNode",
+      "node_id": "TripoP1TextToModelNode",
+      "display_name": "Tripo P1: Text to Model",
       "module": "nodes_tripo.py",
       "has_price_badge": true,
       "has_price_extractor": false,

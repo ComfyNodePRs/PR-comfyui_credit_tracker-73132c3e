@@ -89,8 +89,19 @@ SUMMARY_KEYS = (
     "model_name",
     "model_id",
     "resolution",
+    "model.resolution",
+    "model.aspect_ratio",
     "duration",
     "duration_seconds",
+    "generate_audio",
+    "multi_shot",
+    "multi_shot.duration",
+    "multi_shot.storyboard_1_duration",
+    "multi_shot.storyboard_2_duration",
+    "multi_shot.storyboard_3_duration",
+    "multi_shot.storyboard_4_duration",
+    "multi_shot.storyboard_5_duration",
+    "multi_shot.storyboard_6_duration",
     "aspect_ratio",
     "response_modalities",
     "number_of_images",
@@ -315,6 +326,74 @@ def _estimate_veo_usd(class_type: str, inputs: dict[str, Any]) -> float:
     return per_second * duration
 
 
+def _dynamic_combo_value(inputs: dict[str, Any], key: str, default: str) -> str:
+    value = _input_value(inputs, (key,), None)
+    if isinstance(value, dict):
+        for nested_key in (key, "value", "option", "selected", "mode"):
+            nested_value = value.get(nested_key)
+            text = _scalar_text(nested_value).strip()
+            if text:
+                return text
+        return default
+
+    text = _scalar_text(value).strip()
+    return text or default
+
+
+def _dynamic_combo_bool(inputs: dict[str, Any], combo_key: str, bool_key: str, default: bool = False) -> bool:
+    value = _input_nested(inputs, f"{combo_key}.{bool_key}", None)
+    if value is not None:
+        return _truthy(value)
+
+    combo_value = _input_value(inputs, (combo_key,), None)
+    if isinstance(combo_value, dict) and bool_key in combo_value:
+        return _truthy(combo_value.get(bool_key))
+
+    flat_value = _input_value(inputs, (f"{combo_key}.{bool_key}", bool_key), None)
+    if flat_value is not None:
+        return _truthy(flat_value)
+
+    return default
+
+
+def _has_connected_or_supplied_input(inputs: dict[str, Any], key: str) -> bool:
+    value = _input_value(inputs, (key,), None)
+    if _is_connected_input(value):
+        return True
+    return bool(_scalar_text(value).strip())
+
+
+def _estimate_hunyuan_3d_model_usd(inputs: dict[str, Any], *, include_multiview: bool) -> float:
+    generate_type = _dynamic_combo_value(inputs, "generate_type", "Normal").casefold()
+    if generate_type in {"normal", "sketch"}:
+        base = 25.0
+    elif generate_type == "lowpoly":
+        base = 30.0
+    else:
+        base = 15.0
+
+    extras = 0.0
+    if include_multiview and any(
+        _has_connected_or_supplied_input(inputs, key)
+        for key in ("image_left", "image_right", "image_back")
+    ):
+        extras += 10.0
+    if _dynamic_combo_bool(inputs, "generate_type", "pbr", False):
+        extras += 10.0
+    if _safe_int(_input_value(inputs, ("face_count", "faceCount"), 500000), 500000) != 500000:
+        extras += 10.0
+
+    return (base + extras) * 0.02
+
+
+def _estimate_meshy_image_model_usd(inputs: dict[str, Any], *, multi_image: bool) -> float:
+    should_texture = _dynamic_combo_value(inputs, "should_texture", "true").casefold()
+    texture_enabled = should_texture not in {"false", "0", "no", "off"}
+    if multi_image:
+        return 0.6 if texture_enabled else 0.2
+    return 1.2 if texture_enabled else 0.8
+
+
 def _estimate_price_badge_credits(
     class_type: str,
     inputs: dict[str, Any],
@@ -373,6 +452,14 @@ def _estimate_price_badge_credits(
         usd = _estimate_kling_avatar_usd(inputs)
     elif normalized in {"veovideogenerationnode", "veo3videogenerationnode", "veo3firstlastframenode"}:
         usd = _estimate_veo_usd(class_type, inputs)
+    elif normalized == "tencenttexttomodelnode":
+        usd = _estimate_hunyuan_3d_model_usd(inputs, include_multiview=False)
+    elif normalized == "tencentimagetomodelnode":
+        usd = _estimate_hunyuan_3d_model_usd(inputs, include_multiview=True)
+    elif normalized == "meshyimagetomodelnode":
+        usd = _estimate_meshy_image_model_usd(inputs, multi_image=False)
+    elif normalized == "meshymultiimagetomodelnode":
+        usd = _estimate_meshy_image_model_usd(inputs, multi_image=True)
 
     return round(max(0.0, usd) * CREDITS_PER_USD, 4)
 
@@ -746,7 +833,14 @@ def _is_connected_input(value: Any) -> bool:
 
 
 def _extract_model_name(inputs: dict[str, Any]) -> str:
-    return _scalar_text(_input_value(inputs, MODEL_KEYS, ""))
+    direct = _scalar_text(_input_value(inputs, MODEL_KEYS, ""))
+    if direct:
+        return direct
+    for key in ("model.model_name", "model.model", "model.model_id"):
+        nested = _scalar_text(_input_nested(inputs, key, ""))
+        if nested:
+            return nested
+    return ""
 
 
 def _extract_input_summary(inputs: dict[str, Any]) -> str:
@@ -756,6 +850,13 @@ def _extract_input_summary(inputs: dict[str, Any]) -> str:
         if _normalize(key) not in normalized_keys:
             continue
         if isinstance(value, (list, tuple, dict)):
+            continue
+        summary[key] = value
+    for key in SUMMARY_KEYS:
+        if key in summary or "." not in key:
+            continue
+        value = _input_nested(inputs, key, None)
+        if value is None or isinstance(value, (list, tuple, dict)):
             continue
         summary[key] = value
     try:
@@ -793,7 +894,25 @@ def _extract_quantity(inputs: dict[str, Any]) -> int:
     return max(1, _safe_int(_input_value(inputs, QUANTITY_KEYS, 1), 1))
 
 
-def _extract_duration(inputs: dict[str, Any]) -> float:
+def _extract_duration(inputs: dict[str, Any], class_type: str = "") -> float:
+    normalized = _normalize(class_type)
+    if normalized == "klingvideonode":
+        duration = _kling_multishot_duration(inputs, 0.0)
+        if duration > 0:
+            return duration
+    elif normalized in {
+        "klingfirstlastframenode",
+        "klingomniprotexttovideonode",
+        "klingomniprofirstlastframenode",
+        "klingomniprovideotovideonode",
+        "klingomniproimagetovideonode",
+        "klingomniproeditvideonode",
+        "klingtexttovideowithaudio",
+        "klingimagetovideowithaudio",
+    }:
+        duration = _kling_duration(inputs, 0.0)
+        if duration > 0:
+            return duration
     return max(0.0, _safe_float(_input_value(inputs, DURATION_KEYS, 0.0), 0.0))
 
 
@@ -806,8 +925,15 @@ def _extract_resolution(inputs: dict[str, Any]) -> str:
 
     value = _input_value(inputs, RESOLUTION_KEYS, "")
     if isinstance(value, (list, tuple)) or value is None:
-        return ""
-    return str(value)
+        value = ""
+    if not isinstance(value, dict) and str(value).strip():
+        return str(value)
+
+    for key in ("model.resolution", "output.resolution"):
+        nested = _input_nested(inputs, key, None)
+        if nested is not None and not isinstance(nested, (list, tuple, dict)):
+            return str(nested)
+    return ""
 
 
 def _pricing_aliases(partner_name: str, settings: dict[str, Any]) -> list[str]:
@@ -893,7 +1019,7 @@ def _find_partner_nodes(
             "model_name": _extract_model_name(inputs),
             "input_summary": _extract_input_summary(inputs),
             "quantity": _extract_quantity(inputs),
-            "duration_seconds": _extract_duration(inputs),
+            "duration_seconds": _extract_duration(inputs, class_type),
             "resolution": _extract_resolution(inputs),
             "fallback_credits": fallback_credits,
         }

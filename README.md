@@ -91,7 +91,7 @@ No database files are copied or centralized
 
 Install `ComfyUI-Credit-Tracker` on every ComfyUI machine you want to track.
 
-Copy `instance_config.example.json` to `instance_config.json`, then edit it for the local machine:
+On AI 002, edit:
 
 ```text
 ComfyUI/custom_nodes/comfyui_credit_tracker/instance_config.json
@@ -99,28 +99,30 @@ ComfyUI/custom_nodes/comfyui_credit_tracker/instance_config.json
 
 ```json
 {
-  "name": "Render PC 01",
-  "base_url": "http://192.168.1.10:8188"
+  "name": "AI 002 PCW",
+  "base_url": "http://10.101.41.106:8188"
 }
 ```
 
-Copy `remote_instances.example.json` to `remote_instances.json`, then list the other tracker machines:
+Then edit:
 
 ```text
 ComfyUI/custom_nodes/comfyui_credit_tracker/remote_instances.json
 ```
 
+Example:
+
 ```json
 [
   {
-    "name": "Render PC 02",
-    "base_url": "http://192.168.1.11:8188",
+    "name": "AI 001 PCW",
+    "base_url": "http://10.101.41.105:8188",
     "enabled": true
   }
 ]
 ```
 
-On each remote PC, use the opposite setup: its `instance_config.json` should describe itself, and its `remote_instances.json` should point back to the other ComfyUI tracker machines.
+On AI 001, use the opposite setup: `instance_config.json` should say `AI 001 PCW`, and `remote_instances.json` should point at `http://10.101.41.106:8188` with name `AI 002 PCW`.
 
 Then restart the main ComfyUI and open:
 
@@ -140,8 +142,8 @@ The dashboard will show:
 The remote machine must have this tracker installed and reachable at:
 
 ```text
-http://192.168.1.11:8188/credit-tracker/api/summary
-http://192.168.1.11:8188/credit-tracker/api/usage-rows
+http://10.101.41.105:8188/credit-tracker/api/summary
+http://10.101.41.105:8188/credit-tracker/api/usage-rows
 ```
 
 If it is not installed or the network blocks the port, the main dashboard shows that instance as offline/error instead of crashing.
@@ -149,8 +151,8 @@ If it is not installed or the network blocks the port, the main dashboard shows 
 For matching totals on both machines, install the same tracker version on both PCs and configure each dashboard to point at the other machine:
 
 ```text
-Render PC 01: http://192.168.1.10:8188
-Render PC 02: http://192.168.1.11:8188
+AI 001 PCW: http://10.101.41.105:8188
+AI 002 PCW: http://10.101.41.106:8188
 ```
 
 If a database was copied by mistake, federated totals use each row's `dedupe_key` so copied historical runs are counted once. Each machine's local card still shows that machine's own local SQLite total; the network total is the shared deduped number.

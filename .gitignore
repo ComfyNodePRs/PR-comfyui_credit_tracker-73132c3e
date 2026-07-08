@@ -2,6 +2,7 @@
 usage_log.db
 usage_log*.db
 backups/
+outputs/
 __pycache__/
 *.py[cod]
 tracker_status.json

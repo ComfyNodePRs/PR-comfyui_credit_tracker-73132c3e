@@ -21,12 +21,12 @@ except Exception:
     PromptServer = None
 
 try:
-    from .tracker_db import CREDITS_PER_USD, DB_PATH, LOGGER, UsageRecord, balance_snapshot_summary, initialize_database, insert_usage_record, make_dedupe_key, record_balance_snapshot
+    from .tracker_db import CREDITS_PER_USD, DB_PATH, LOGGER, UsageRecord, balance_snapshot_movement_summary, balance_snapshot_summary, initialize_database, insert_usage_record, make_dedupe_key, record_balance_snapshot
     from .pricing_sync import load_pricing_cache, search_pricing_cache, sync_pricing_cache
     from .official_usage import official_usage_summary, remember_auth_headers, sync_official_usage_events
     from .peer_sync import PEER_SYNC_TOKEN
 except ImportError:
-    from tracker_db import CREDITS_PER_USD, DB_PATH, LOGGER, UsageRecord, balance_snapshot_summary, initialize_database, insert_usage_record, make_dedupe_key, record_balance_snapshot
+    from tracker_db import CREDITS_PER_USD, DB_PATH, LOGGER, UsageRecord, balance_snapshot_movement_summary, balance_snapshot_summary, initialize_database, insert_usage_record, make_dedupe_key, record_balance_snapshot
     from pricing_sync import load_pricing_cache, search_pricing_cache, sync_pricing_cache
     from official_usage import official_usage_summary, remember_auth_headers, sync_official_usage_events
     from peer_sync import PEER_SYNC_TOKEN
@@ -75,6 +75,25 @@ BALANCE_CACHE: dict[str, Any] = {
         "error": "Not fetched yet",
     },
 }
+
+KLING_V3_RESOLUTION_BUCKETS = ("720p", "1080p", "4K")
+KLING_V3_RESOLUTION_ORDER = {"720p": 0, "1080p": 1, "4K": 2, "Unknown": 3}
+KLING_V3_VIDEO_CLASS_TYPES = {
+    "klingvideonode",
+    "klingfirstlastframenode",
+    "klingomniprotexttovideonode",
+    "klingomniprofirstlastframenode",
+    "klingomniproimagetovideonode",
+    "klingomniprovideotovideonode",
+    "klingomniproeditvideonode",
+}
+KLING_V3_VIDEO_RATES = (
+    {"resolution": "4K", "audio": "audio", "rate": 0.42},
+    {"resolution": "1080p", "audio": "audio on", "rate": 0.168},
+    {"resolution": "1080p", "audio": "audio off", "rate": 0.112},
+    {"resolution": "720p", "audio": "audio on", "rate": 0.126},
+    {"resolution": "720p", "audio": "audio off", "rate": 0.084},
+)
 
 
 def _connect() -> sqlite3.Connection:
@@ -189,6 +208,7 @@ def _query_filters(params: dict[str, str]) -> tuple[str, list[Any]]:
         clauses.append(
             "("
             "source = 'runtime_price' "
+            "OR source = 'official_usage_recovery' "
             "OR notes LIKE '%status=execution_success%' "
             "OR notes NOT LIKE '%status=execution_error%'"
             ")"
@@ -217,6 +237,192 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _first_nonempty(*values: Any) -> Any:
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return ""
+
+
+def _normalize_resolution_label(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if "4k" in text or "2160" in text or "3840" in text:
+        return "4K"
+    if "1080" in text:
+        return "1080p"
+    if "720" in text:
+        return "720p"
+    return ""
+
+
+def _parse_row_input_summary(row: dict[str, Any]) -> dict[str, Any]:
+    raw = row.get("input_summary")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(str(raw))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _summary_audio_label(value: Any) -> str:
+    if value is None or str(value).strip() == "":
+        return ""
+    text = str(value).strip().lower()
+    return "audio on" if text in {"true", "1", "yes", "on"} else "audio off"
+
+
+def _is_kling_v3_video_row(row: dict[str, Any]) -> bool:
+    class_type = str(row.get("node_class_type") or "").strip().lower()
+    if class_type in KLING_V3_VIDEO_CLASS_TYPES:
+        return True
+
+    partner = str(row.get("partner_node_name") or "").strip().lower()
+    title = str(row.get("node_title") or "").strip().lower()
+    model = str(row.get("model_name") or "").strip().lower()
+    haystack = f"{partner} {title} {class_type} {model}"
+    if "kling" not in haystack or "video" not in haystack:
+        return False
+    return "3.0" in haystack or "kling-v3" in haystack
+
+
+def _kling_v3_row_duration(row: dict[str, Any], summary: dict[str, Any]) -> float:
+    storyboard_total = sum(_safe_float(summary.get(f"multi_shot.storyboard_{index}_duration"), 0.0) for index in range(1, 7))
+    if storyboard_total > 0:
+        return storyboard_total
+
+    for value in (
+        summary.get("multi_shot.duration"),
+        summary.get("duration"),
+        summary.get("duration_seconds"),
+        row.get("duration_seconds"),
+    ):
+        duration = _safe_float(value, 0.0)
+        if duration > 0:
+            return duration
+    return 0.0
+
+
+def _kling_v3_row_usd(row: dict[str, Any]) -> float:
+    usd = _safe_float(row.get("estimated_usd"), 0.0)
+    if usd > 0:
+        return usd
+    credits = _safe_float(row.get("estimated_credits"), 0.0)
+    return credits / CREDITS_PER_USD if credits > 0 and CREDITS_PER_USD > 0 else 0.0
+
+
+def _kling_v3_resolution_for_row(row: dict[str, Any]) -> tuple[str, bool]:
+    summary = _parse_row_input_summary(row)
+    explicit = _normalize_resolution_label(
+        _first_nonempty(
+            row.get("resolution"),
+            summary.get("model.resolution"),
+            summary.get("resolution"),
+            summary.get("output.resolution"),
+        )
+    )
+    if explicit:
+        return explicit, False
+
+    duration = _kling_v3_row_duration(row, summary)
+    usd = _kling_v3_row_usd(row)
+    if duration <= 0 or usd <= 0:
+        return "Unknown", False
+
+    audio = _summary_audio_label(_first_nonempty(summary.get("generate_audio"), summary.get("model.generate_audio")))
+    candidates: list[str] = []
+    for rate in KLING_V3_VIDEO_RATES:
+        rate_audio = str(rate["audio"])
+        if audio and rate_audio != "audio" and rate_audio != audio:
+            continue
+        expected = duration * _safe_float(rate["rate"], 0.0)
+        tolerance = max(0.015, expected * 0.025)
+        if abs(expected - usd) <= tolerance:
+            candidates.append(str(rate["resolution"]))
+
+    unique = sorted(set(candidates), key=lambda label: KLING_V3_RESOLUTION_ORDER.get(label, 99))
+    if len(unique) == 1:
+        return unique[0], True
+    return "Unknown", False
+
+
+def _new_kling_resolution_group(resolution: str, partner: str = "") -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "resolution": resolution,
+        "total_runs": 0,
+        "total_quantity": 0.0,
+        "total_duration_seconds": 0.0,
+        "total_estimated_credits": 0.0,
+        "total_estimated_usd": 0.0,
+        "inferred_runs": 0,
+        "unknown_runs": 0,
+    }
+    if partner:
+        row["partner_node_name"] = partner
+    return row
+
+
+def _add_to_kling_resolution_group(target: dict[str, Any], row: dict[str, Any], inferred: bool, unknown: bool) -> None:
+    target["total_runs"] += 1
+    target["total_quantity"] += _safe_float(row.get("quantity"), 0.0)
+    target["total_duration_seconds"] += _safe_float(row.get("duration_seconds"), 0.0)
+    target["total_estimated_credits"] += _safe_float(row.get("estimated_credits"), 0.0)
+    target["total_estimated_usd"] += _kling_v3_row_usd(row)
+    if inferred:
+        target["inferred_runs"] += 1
+    if unknown:
+        target["unknown_runs"] += 1
+
+
+def _round_kling_resolution_group(row: dict[str, Any]) -> dict[str, Any]:
+    for key in ("total_quantity", "total_duration_seconds", "total_estimated_credits", "total_estimated_usd"):
+        row[key] = round(_safe_float(row.get(key), 0.0), 4)
+    return row
+
+
+def _kling_v3_resolution_payload(rows: list[dict[str, Any]], limit: int) -> dict[str, Any]:
+    totals = {resolution: _new_kling_resolution_group(resolution) for resolution in (*KLING_V3_RESOLUTION_BUCKETS, "Unknown")}
+    by_task: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for row in rows:
+        if not _is_kling_v3_video_row(row):
+            continue
+        resolution, inferred = _kling_v3_resolution_for_row(row)
+        if resolution not in totals:
+            resolution = "Unknown"
+            inferred = False
+        unknown = resolution == "Unknown"
+        partner = str(row.get("partner_node_name") or "").strip() or "Kling 3.0"
+
+        _add_to_kling_resolution_group(totals[resolution], row, inferred, unknown)
+        task_key = (partner, resolution)
+        task_group = by_task.setdefault(task_key, _new_kling_resolution_group(resolution, partner))
+        _add_to_kling_resolution_group(task_group, row, inferred, unknown)
+
+    total_rows = [
+        _round_kling_resolution_group(row)
+        for row in totals.values()
+        if row["resolution"] != "Unknown" or int(row.get("total_runs") or 0) > 0
+    ]
+    task_rows = [_round_kling_resolution_group(row) for row in by_task.values()]
+    task_rows.sort(
+        key=lambda row: (
+            str(row.get("partner_node_name") or ""),
+            KLING_V3_RESOLUTION_ORDER.get(str(row.get("resolution") or ""), 99),
+        )
+    )
+    return {
+        "totals": total_rows,
+        "by_task": task_rows[:limit],
+    }
 
 
 def _fetch_credit_balance() -> dict[str, Any]:
@@ -401,55 +607,17 @@ def _balance_snapshot_summary_for_filters(params: dict[str, str]) -> dict[str, A
 
     where_sql = "WHERE " + " AND ".join(clauses)
     with _connect() as connection:
-        first = connection.execute(
+        rows = connection.execute(
             f"""
             SELECT *
             FROM balance_snapshots
             {where_sql}
             ORDER BY timestamp ASC, id ASC
-            LIMIT 1
             """,
             values,
-        ).fetchone()
-        latest = connection.execute(
-            f"""
-            SELECT *
-            FROM balance_snapshots
-            {where_sql}
-            ORDER BY timestamp DESC, id DESC
-            LIMIT 1
-            """,
-            values,
-        ).fetchone()
-        count = connection.execute(
-            f"SELECT COUNT(*) FROM balance_snapshots {where_sql}",
-            values,
-        ).fetchone()[0]
+        ).fetchall()
 
-    if not first or not latest:
-        return {
-            "ok": False,
-            "snapshot_count": int(count or 0),
-            "message": "No balance snapshots for this date range",
-        }
-
-    first_credits = _safe_float(first["credits"], 0.0)
-    latest_credits = _safe_float(latest["credits"], 0.0)
-    first_usd = _safe_float(first["usd"], 0.0)
-    latest_usd = _safe_float(latest["usd"], 0.0)
-    delta_credits = round(first_credits - latest_credits, 4)
-    delta_usd = round(first_usd - latest_usd, 4)
-    return {
-        "ok": True,
-        "snapshot_count": int(count or 0),
-        "first": dict(first),
-        "latest": dict(latest),
-        "balance_delta_credits": delta_credits,
-        "balance_delta_usd": delta_usd,
-        "real_consumed_credits": max(delta_credits, 0.0),
-        "real_consumed_usd": max(delta_usd, 0.0),
-        "balance_increased": latest_credits > first_credits,
-    }
+    return balance_snapshot_movement_summary(rows, empty_message="No balance snapshots for this date range")
 
 
 def _balance_reconciliation_payload(
@@ -544,13 +712,20 @@ def _system_health_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _default_remote_instances() -> list[dict[str, Any]]:
-    return []
+    return [
+        {
+            "name": "AI 001 PCW",
+            "base_url": "http://10.101.41.105:8188",
+            "enabled": True,
+            "notes": "Install ComfyUI-Credit-Tracker on this machine.",
+        }
+    ]
 
 
 def _default_instance_config() -> dict[str, Any]:
     return {
-        "name": "This ComfyUI",
-        "base_url": "http://127.0.0.1:8188",
+        "name": "AI 002 PCW",
+        "base_url": "http://10.101.41.106:8188",
         "notes": "Local tracker instance name shown in the federated dashboard.",
     }
 
@@ -1116,6 +1291,7 @@ def _federated_payload(local_payload: dict[str, Any], params: dict[str, str], li
         "by_project": _group_usage_rows(deduped_usage_rows, "project_name", limit),
         "by_model": _group_usage_rows_by_model(deduped_usage_rows, limit),
         "daily": _group_usage_rows_by_day(deduped_usage_rows),
+        "kling_v3_resolution": _kling_v3_resolution_payload(deduped_usage_rows, limit),
         "expensive": sorted(deduped_usage_rows, key=lambda row: (_safe_float(row.get("estimated_credits"), 0.0), str(row.get("timestamp") or "")), reverse=True)[:limit],
         "recent": recent_rows,
         "remotes": remote_payloads,
@@ -1301,6 +1477,15 @@ def _summary_payload(params: dict[str, str]) -> dict[str, Any]:
             [*values, limit],
         ).fetchall()
 
+        kling_v3_resolution_rows = connection.execute(
+            f"""
+            SELECT {", ".join(FULL_COLUMNS)}
+            FROM credit_usage
+            {where_sql}
+            """,
+            values,
+        ).fetchall()
+
         filter_options = {
             "projects": [
                 row[0]
@@ -1362,6 +1547,7 @@ def _summary_payload(params: dict[str, str]) -> dict[str, Any]:
         "by_workflow": _rows_to_dicts(by_workflow),
         "daily": _rows_to_dicts(daily),
         "expensive": _rows_to_dicts(expensive),
+        "kling_v3_resolution": _kling_v3_resolution_payload(_rows_to_dicts(kling_v3_resolution_rows), limit),
         "data_quality": dict(data_quality),
         "recent": _rows_to_dicts(recent),
     }
@@ -1680,12 +1866,17 @@ def _dashboard_html() -> str:
     #instances th:nth-child(6), #instances td:nth-child(6) { width: auto; padding-left: 28px; }
     #instances td:nth-child(6) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     code { font-family: Consolas, monospace; font-size: 12px; color: #526177; }
+    .quality-cell { min-width: 108px; }
+    .quality-pill { display: inline-grid; place-items: center; min-width: 56px; min-height: 24px; padding: 2px 8px; border-radius: 999px; color: #075985; background: #e0f2fe; font-size: 12px; font-weight: 900; text-transform: uppercase; }
+    .quality-pill.inferred { color: #9a3412; background: #ffedd5; }
+    .quality-cell small { display: block; margin-top: 4px; color: #64748b; font-size: 11px; line-height: 1.25; overflow-wrap: anywhere; }
     .wide { grid-column: 1 / -1; }
     .chart { width: 100%; height: 240px; display: block; }
-    .daily-summary { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)); gap: 12px; padding: 18px; border-bottom: 1px solid #edf1f6; }
-    .daily-summary-item { border: 1px solid #e2e8f0; border-radius: 7px; padding: 12px; background: #fbfdff; }
-    .daily-summary-item span { display: block; color: #64748b; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px; }
-    .daily-summary-item strong { display: block; font-size: 24px; line-height: 1.1; font-weight: 900; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .daily-summary, .resolution-summary { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)); gap: 12px; padding: 18px; border-bottom: 1px solid #edf1f6; }
+    .daily-summary-item, .resolution-summary-item { border: 1px solid #e2e8f0; border-radius: 7px; padding: 12px; background: #fbfdff; }
+    .daily-summary-item span, .resolution-summary-item span { display: block; color: #64748b; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px; }
+    .daily-summary-item strong, .resolution-summary-item strong { display: block; font-size: 24px; line-height: 1.1; font-weight: 900; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .daily-summary-item small, .resolution-summary-item small { display: block; margin-top: 6px; color: #526177; font-size: 12px; line-height: 1.25; }
     .truncate { position: relative; display: inline-block; max-width: 100%; cursor: help; overflow: visible; }
     .truncate:hover::after { content: attr(data-full); position: absolute; left: 0; top: 120%; z-index: 50; max-width: 460px; min-width: 180px; padding: 8px 10px; color: #fff; background: #111827; border-radius: 6px; box-shadow: 0 12px 30px rgba(15, 23, 42, .24); white-space: normal; overflow-wrap: anywhere; font-family: Inter, Segoe UI, Arial, sans-serif; font-size: 12px; line-height: 1.35; }
     .share-layout { display: grid; grid-template-columns: minmax(280px, 420px) 1fr; gap: 18px; align-items: center; padding: 18px; }
@@ -1727,7 +1918,7 @@ def _dashboard_html() -> str:
     details.collapsible-section summary::after { content: "+"; float: right; color: #276fe0; font-weight: 900; }
     details.collapsible-section[open] summary { border-bottom-color: #dbe3ef; }
     details.collapsible-section[open] summary::after { content: "-"; }
-    @media (max-width: 1100px) { .header-row, .filter-bar, .cards, .grid, .share-layout, .reconcile, .health-grid, .project-summary, .project-body, .daily-summary { grid-template-columns: 1fr; display: grid; } .header-actions { justify-content: start; } .share-row { grid-template-columns: 14px minmax(120px, 1fr) 80px 90px; } .share-budget { display: none; } header { position: static; } }
+    @media (max-width: 1100px) { .header-row, .filter-bar, .cards, .grid, .share-layout, .reconcile, .health-grid, .project-summary, .project-body, .daily-summary, .resolution-summary { grid-template-columns: 1fr; display: grid; } .header-actions { justify-content: start; } .share-row { grid-template-columns: 14px minmax(120px, 1fr) 80px 90px; } .share-budget { display: none; } header { position: static; } }
   </style>
 </head>
 <body>
@@ -1830,6 +2021,7 @@ def _dashboard_html() -> str:
       </section>
       <section class="wide"><h2>Credits Over Time</h2><canvas class="chart" id="dailyChart"></canvas></section>
       <section class="wide"><div class="section-head"><h2>Daily Breakdown</h2><span class="badge" id="dailyRangeBadge">All Time</span></div><div class="status-line" id="dailyStatus">Select a date range to review daily spend.</div><div class="daily-summary" id="dailySummary"></div><table id="dailyBreakdown"></table></section>
+      <section class="wide"><div class="section-head"><h2>Kling 3.0 Resolution Mix</h2><span class="badge" id="klingResolutionBadge">0 tasks</span></div><div class="resolution-summary" id="klingResolutionSummary"></div><table id="klingResolution"></table></section>
       <section class="wide"><h2>Spend Share by Partner Node</h2><div class="share-layout"><canvas class="share-chart" id="partnerShareChart"></canvas><div class="share-legend" id="partnerShareLegend"></div></div></section>
       <section class="wide"><h2>Balance Reconciliation</h2><div class="status-line" id="balanceReconciliationStatus">Waiting for balance snapshots</div><div class="reconcile" id="balanceReconciliation"></div></section>
       <section class="wide"><h2>Federated Instances</h2><div class="status-line" id="federatedStatus">Reading local tracker only</div><table id="instances"></table></section>
@@ -1851,7 +2043,14 @@ def _dashboard_html() -> str:
     const money = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
     const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
     const shareColors = ["#276fe0", "#1c9a8a", "#d24b63", "#8b6bd9", "#e58f2a", "#2f8ccf", "#5c7c2f", "#a95f37", "#64748b"];
-    const numericHeads = new Set(["Runs", "Tasks", "Credits", "USD", "Share", "Budget Used", "Avg / Run"]);
+    const numericHeads = new Set(["Runs", "Tasks", "Inferred", "Credits", "USD", "Share", "Budget Used", "Avg / Run"]);
+    const KLING_V3_RATES = [
+      { resolution: "4K", audio: "audio", rate: 0.42 },
+      { resolution: "1080p", audio: "audio on", rate: 0.168 },
+      { resolution: "1080p", audio: "audio off", rate: 0.112 },
+      { resolution: "720p", audio: "audio on", rate: 0.126 },
+      { resolution: "720p", audio: "audio off", rate: 0.084 },
+    ];
     let lastDashboardData = null;
     let showAllRecent = false;
     let showAllNetworkRecent = false;
@@ -1925,6 +2124,85 @@ def _dashboard_html() -> str:
     function visibleRows(rows, expanded, count = 5) {
       const safeRows = rows || [];
       return expanded ? safeRows : safeRows.slice(0, count);
+    }
+    function parseSummary(row) {
+      try {
+        return JSON.parse(row?.input_summary || "{}") || {};
+      } catch {
+        return {};
+      }
+    }
+    function firstValue(...values) {
+      for (const value of values) {
+        if (value !== undefined && value !== null && String(value).trim() !== "") return value;
+      }
+      return "";
+    }
+    function normalizedResolution(value) {
+      const text = String(value || "").trim().toLowerCase();
+      if (!text) return "";
+      if (text.includes("4k") || text.includes("2160") || text.includes("3840")) return "4K";
+      if (text.includes("1080")) return "1080p";
+      if (text.includes("720")) return "720p";
+      return text;
+    }
+    function audioLabel(value) {
+      if (value === undefined || value === null || String(value).trim() === "") return "";
+      const text = String(value).trim().toLowerCase();
+      return ["true", "1", "yes", "on"].includes(text) ? "audio on" : "audio off";
+    }
+    function rowUsd(row) {
+      const direct = Number(row?.estimated_usd || 0);
+      if (direct > 0) return direct;
+      const credits = Number(row?.estimated_credits || 0);
+      const creditsPerUsd = Number(lastDashboardData?.credits_per_usd || 211);
+      return credits > 0 && creditsPerUsd > 0 ? credits / creditsPerUsd : 0;
+    }
+    function isKlingV3Video(row) {
+      const haystack = `${row?.partner_node_name || ""} ${row?.node_class_type || ""} ${row?.node_title || ""}`.toLowerCase();
+      return haystack.includes("kling 3.0 video") || haystack.includes("klingvideonode");
+    }
+    function inferKlingQuality(row, summary) {
+      if (!isKlingV3Video(row)) return [];
+      const usd = rowUsd(row);
+      if (usd <= 0) return [];
+      const multiShot = String(firstValue(summary.multi_shot, summary["multi_shot"]) || "").toLowerCase();
+      const hasStoryboards = multiShot && multiShot !== "disabled";
+      const minDuration = hasStoryboards ? 1 : 3;
+      const maxDuration = hasStoryboards ? 90 : 15;
+      return KLING_V3_RATES
+        .map(rate => {
+          const duration = usd / rate.rate;
+          const rounded = Math.round(duration);
+          return { ...rate, duration: rounded, exact: Math.abs(duration - rounded) < 0.02 };
+        })
+        .filter(candidate => candidate.exact && candidate.duration >= minDuration && candidate.duration <= maxDuration);
+    }
+    function qualityInfo(row) {
+      const summary = parseSummary(row);
+      const resolution = normalizedResolution(firstValue(row?.resolution, summary["model.resolution"], summary.resolution));
+      const audio = audioLabel(firstValue(summary.generate_audio, summary["generate_audio"]));
+      const explicitDuration = Number(firstValue(summary["multi_shot.duration"], summary.duration, summary.duration_seconds, row?.duration_seconds));
+      if (resolution) {
+        const parts = [];
+        if (Number.isFinite(explicitDuration) && explicitDuration > 0 && explicitDuration <= 90) parts.push(`${fmt.format(explicitDuration)}s`);
+        if (audio) parts.push(audio);
+        return { label: resolution, details: parts.join(" | "), inferred: false, title: parts.join(", ") };
+      }
+
+      const candidates = inferKlingQuality(row, summary);
+      if (!candidates.length) return { label: "", details: "", inferred: false, title: "" };
+      const uniqueResolutions = [...new Set(candidates.map(candidate => candidate.resolution))];
+      const label = uniqueResolutions.length === 1 ? uniqueResolutions[0] : `${uniqueResolutions.slice(0, 2).join("/")} ?`;
+      const details = candidates.length === 1
+        ? `${fmt.format(candidates[0].duration)}s | inferred`
+        : `inferred: ${candidates.slice(0, 3).map(candidate => `${candidate.resolution} ${fmt.format(candidate.duration)}s ${candidate.audio}`).join(" or ")}`;
+      return { label, details, inferred: true, title: details };
+    }
+    function qualityCell(row) {
+      const info = qualityInfo(row);
+      if (!info.label) return "-";
+      return `<span class="quality-pill${info.inferred ? " inferred" : ""}" title="${esc(info.title || "")}">${esc(info.label)}</span>${info.details ? `<small>${esc(info.details)}</small>` : ""}`;
     }
     function toggleRecent() {
       showAllRecent = !showAllRecent;
@@ -2094,6 +2372,32 @@ def _dashboard_html() -> str:
         const runs = Number(r.total_runs || 0);
         const usd = Number(r.total_estimated_usd || 0);
         return `<tr><td>${esc(r.day || "-")}</td><td class="num">${fmt.format(runs)}</td><td class="num">${fmt.format(r.total_estimated_credits || 0)}</td><td class="num">${money.format(usd)}</td><td class="num">${money.format(runs ? usd / runs : 0)}</td></tr>`;
+      });
+    }
+    function renderKlingResolutionMix(data) {
+      const source = data?.federated || data || {};
+      const payload = source.kling_v3_resolution || data?.kling_v3_resolution || {};
+      const totals = payload.totals || [];
+      const byTask = payload.by_task || [];
+      const totalRuns = totals.reduce((sum, row) => sum + Number(row.total_runs || 0), 0);
+      const summary = document.getElementById("klingResolutionSummary");
+      const badge = document.getElementById("klingResolutionBadge");
+      const ordered = ["720p", "1080p", "4K", "Unknown"].map(label => totals.find(row => row.resolution === label) || { resolution: label, total_runs: 0, total_estimated_usd: 0, inferred_runs: 0 });
+
+      badge.textContent = `${fmt.format(totalRuns)} tasks`;
+      badge.className = `badge ${totalRuns ? "online" : ""}`;
+      summary.innerHTML = ordered.map(row => {
+        const inferred = Number(row.inferred_runs || 0);
+        const note = row.resolution === "Unknown"
+          ? "needs explicit metadata"
+          : inferred ? `${fmt.format(inferred)} inferred from spend` : "explicit metadata";
+        return `<div class="resolution-summary-item"><span>${esc(row.resolution)}</span><strong>${fmt.format(row.total_runs || 0)}</strong><small>${money.format(row.total_estimated_usd || 0)} | ${esc(note)}</small></div>`;
+      }).join("");
+
+      table("klingResolution", ["Task", "Resolution", "Runs", "Inferred", "Credits", "USD"], byTask, r => {
+        const inferred = Number(r.inferred_runs || 0);
+        const resolutionClass = inferred ? " inferred" : "";
+        return `<tr><td>${trunc(r.partner_node_name || "Kling 3.0", 34)}</td><td><span class="quality-pill${resolutionClass}">${esc(r.resolution || "Unknown")}</span></td><td class="num">${fmt.format(r.total_runs || 0)}</td><td class="num">${fmt.format(inferred)}</td><td class="num">${fmt.format(r.total_estimated_credits || 0)}</td><td class="num">${money.format(r.total_estimated_usd || 0)}</td></tr>`;
       });
     }
     function partnerShareRows(rows) {
@@ -2310,17 +2614,19 @@ def _dashboard_html() -> str:
       const first = reconciliation.first || {};
       const latest = reconciliation.latest || {};
       const realConsumed = Number(reconciliation.real_consumed_credits || 0);
+      const added = Number(reconciliation.balance_added_credits || 0);
       const tracked = Number(reconciliation.tracked_credits || 0);
       const gap = Number(reconciliation.untracked_credits || 0);
       const possibleUntracked = Math.max(gap, 0);
       const gapIsWarning = gap > 1;
       status.classList.toggle("error", gapIsWarning);
-      let direction = reconciliation.balance_increased ? "Balance increased since first snapshot, likely because credits were purchased or the snapshot window restarted." : "Real consumed is calculated from first snapshot balance minus latest snapshot balance.";
-      if (gap < -1) direction = "Tracker estimate is higher than balance-snapshot consumption because some tracked rows happened before the first saved balance snapshot.";
+      let direction = added > 0 ? `Real consumed is summed from balance drops; positive balance changes/top-ups add ${fmt.format(added)} credits.` : "Real consumed is calculated from balance drops between saved snapshots.";
+      if (gap < -1) direction = "Tracker estimate is higher than balance-snapshot consumption in this snapshot window.";
       status.innerHTML = `Snapshots: <strong>${fmt.format(reconciliation.snapshot_count || 0)}</strong> | First: <strong>${esc(first.timestamp || "-")}</strong> | Latest: <strong>${esc(latest.timestamp || "-")}</strong> | ${esc(direction)}`;
       container.innerHTML = `
         <div class="reconcile-item"><span>Starting Balance</span><strong>${fmt.format(first.credits || 0)}</strong></div>
         <div class="reconcile-item"><span>Current Balance</span><strong>${fmt.format(latest.credits || 0)}</strong></div>
+        <div class="reconcile-item"><span>Credits Added</span><strong>${fmt.format(added)}</strong></div>
         <div class="reconcile-item"><span>Real Consumed</span><strong>${fmt.format(realConsumed)}</strong></div>
         <div class="reconcile-item"><span>Tracker Estimate</span><strong>${fmt.format(tracked)}</strong></div>
         <div class="reconcile-item ${gapIsWarning ? "warning" : ""}"><span>Possible Untracked</span><strong>${fmt.format(possibleUntracked)}</strong></div>
@@ -2364,7 +2670,7 @@ def _dashboard_html() -> str:
       const button = document.getElementById("toggleRecent");
       button.textContent = showAllRecent ? "Show Less" : `View All (${fmt.format(rows.length)})`;
       button.style.display = rows.length > 5 ? "inline-grid" : "none";
-      table("recent", ["Time", "Partner", "Title", "Model", "Source", "Credits", "Prompt", "Node"], visible, r => `<tr><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 24)}</td><td>${trunc(r.node_title, 24)}</td><td><code>${trunc(r.model_name, 20)}</code></td><td>${esc(r.source)}</td><td class="num">${fmt.format(r.estimated_credits)}</td><td><code>${trunc(r.prompt_id, 15)}</code></td><td><code>${trunc(r.node_id, 15)}</code></td></tr>`);
+      table("recent", ["Time", "Partner", "Title", "Model", "Quality", "Source", "Credits", "Prompt", "Node"], visible, r => `<tr><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 24)}</td><td>${trunc(r.node_title, 24)}</td><td><code>${trunc(r.model_name, 20)}</code></td><td class="quality-cell">${qualityCell(r)}</td><td>${esc(r.source)}</td><td class="num">${fmt.format(r.estimated_credits)}</td><td><code>${trunc(r.prompt_id, 15)}</code></td><td><code>${trunc(r.node_id, 15)}</code></td></tr>`);
     }
     function renderExpensiveRuns(data) {
       const rows = data?.expensive || [];
@@ -2372,7 +2678,7 @@ def _dashboard_html() -> str:
       const button = document.getElementById("toggleExpensive");
       button.textContent = showAllExpensive ? "Show Less" : `View All (${fmt.format(rows.length)})`;
       button.style.display = rows.length > 5 ? "inline-grid" : "none";
-      table("expensive", ["Time", "Partner", "Model", "Credits", "USD"], visible, r => `<tr><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 28)}</td><td><code>${trunc(r.model_name || r.node_title || r.node_class_type, 24)}</code></td><td class="num">${fmt.format(r.estimated_credits)}</td><td class="num">${money.format(r.estimated_usd)}</td></tr>`);
+      table("expensive", ["Time", "Partner", "Model", "Quality", "Credits", "USD"], visible, r => `<tr><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 28)}</td><td><code>${trunc(r.model_name || r.node_title || r.node_class_type, 24)}</code></td><td class="quality-cell">${qualityCell(r)}</td><td class="num">${fmt.format(r.estimated_credits)}</td><td class="num">${money.format(r.estimated_usd)}</td></tr>`);
     }
     function renderOfficialUsage(official) {
       const status = document.getElementById("officialStatus");
@@ -2406,7 +2712,7 @@ def _dashboard_html() -> str:
       const recentButton = document.getElementById("toggleNetworkRecent");
       recentButton.textContent = showAllNetworkRecent ? "Show Less" : `View All (${fmt.format(recentRows.length)})`;
       recentButton.style.display = recentRows.length > 5 ? "inline-grid" : "none";
-      table("networkRecent", ["Instance", "Time", "Partner", "Model", "Source", "Credits"], visibleRecent, r => `<tr><td>${trunc(r.instance_name, 24)}</td><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 26)}</td><td><code>${trunc(r.model_name || r.node_title || r.node_class_type, 24)}</code></td><td>${trunc(r.source, 18)}</td><td class="num">${fmt.format(r.estimated_credits)}</td></tr>`);
+      table("networkRecent", ["Instance", "Time", "Partner", "Model", "Quality", "Source", "Credits"], visibleRecent, r => `<tr><td>${trunc(r.instance_name, 24)}</td><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 26)}</td><td><code>${trunc(r.model_name || r.node_title || r.node_class_type, 24)}</code></td><td class="quality-cell">${qualityCell(r)}</td><td>${trunc(r.source, 18)}</td><td class="num">${fmt.format(r.estimated_credits)}</td></tr>`);
     }
     function renderProjectOverview(data) {
       const projectName = document.getElementById("project").value.trim();
@@ -2450,7 +2756,7 @@ def _dashboard_html() -> str:
         const share = credits > 0 ? (Number(r.total_estimated_credits || 0) / credits) * 100 : 0;
         return `<tr><td>${trunc(r.partner_node_name, 28)}</td><td><code>${trunc(r.model_name, 24)}</code></td><td class="num">${fmt.format(r.total_runs)}</td><td class="num">${fmt.format(r.total_estimated_credits)}</td><td class="num">${money.format(r.total_estimated_usd)}</td><td class="num">${money.format(r.avg_usd_per_run || 0)}</td><td class="num">${fmt.format(share)}%</td></tr>`;
       });
-      table("projectExpensive", ["Time", "Partner", "Model", "USD"], expensive.slice(0, 5), r => `<tr><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 22)}</td><td><code>${trunc(r.model_name || r.node_title || r.node_class_type, 22)}</code></td><td class="num">${money.format(r.estimated_usd || 0)}</td></tr>`);
+      table("projectExpensive", ["Time", "Partner", "Model", "Quality", "USD"], expensive.slice(0, 5), r => `<tr><td>${esc(r.timestamp)}</td><td>${trunc(r.partner_node_name, 22)}</td><td><code>${trunc(r.model_name || r.node_title || r.node_class_type, 22)}</code></td><td class="quality-cell">${qualityCell(r)}</td><td class="num">${money.format(r.estimated_usd || 0)}</td></tr>`);
     }
     async function loadData() {
       const q = params();
@@ -2476,6 +2782,7 @@ def _dashboard_html() -> str:
       const dailySource = data.federated || data;
       drawDailyChart(dailySource.daily || data.daily || []);
       renderDailyBreakdown(data);
+      renderKlingResolutionMix(data);
       renderHealth(data.health || {});
       renderPartnerShare(data.by_partner || data.by_node || [], Number(data.totals.total_estimated_credits || 0), balance);
       renderBalanceReconciliation(data.balance_reconciliation || {});
