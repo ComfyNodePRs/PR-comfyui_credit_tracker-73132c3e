@@ -1706,9 +1706,50 @@ def register_auto_tracker() -> None:
 
     server.send_sync = wrapped_send_sync
 
+    server_credit_capture = False
+
     try:
         from comfy_execution.utils import get_executing_context
         from comfy_api_nodes.util import client as api_client
+
+        # ComfyUI 0.33.x moved API-node cost reporting off the price_extractor
+        # callback and onto the X-Comfy-Credits-Used response header: the proxy
+        # reports the real charge, client.py remembers it per node execution, and
+        # _display_text prefers it over the price argument. No node module passes a
+        # price_extractor any more, so price is now always None and the hook below
+        # never fires -- the node runs, gets billed, and lands in the log as
+        # pricing_mode "unknown" with 0 credits.
+        #
+        # Providers migrated one at a time (OpenAI 2026-08-06, BFL and ByteDance
+        # 2026-08-18), each going dark the day its module was updated, so this reads
+        # the header the migration moves everything to rather than waiting for the
+        # next provider to drop off.
+        #
+        # The header is already in credits; capture_runtime_price and
+        # log_runtime_price_direct both take USD, hence the divide.
+        original_remember_credits = api_client._maybe_remember_credits_used
+
+        def wrapped_remember_credits(node_cls, header_value):
+            result = original_remember_credits(node_cls, header_value)
+            try:
+                credits = api_client._get_remembered_credits_used(node_cls)
+                if credits:
+                    context = get_executing_context()
+                    if context is not None:
+                        price_usd = float(credits) / CREDITS_PER_USD
+                        AUTO_TRACKER.capture_runtime_price(context.prompt_id, context.node_id, price_usd)
+                        AUTO_TRACKER.log_runtime_price_direct(
+                            context.prompt_id,
+                            context.node_id,
+                            _node_schema_id(node_cls),
+                            price_usd,
+                        )
+            except Exception as exc:
+                LOGGER.warning("Automatic tracker could not capture server-reported credits: %s", exc)
+            return result
+
+        api_client._maybe_remember_credits_used = wrapped_remember_credits
+        server_credit_capture = True
 
         original_display_text = api_client._display_text
 
@@ -1734,5 +1775,16 @@ def register_auto_tracker() -> None:
         LOGGER.warning("Automatic tracker could not patch API-node runtime price capture: %s", exc)
 
     server._credit_tracker_auto_registered = True
-    _write_status("registered", {"runtime_price_capture": True, "prompt_hook": True})
+    # server_credit_capture says whether the X-Comfy-Credits-Used hook took. It is
+    # the half that still works once a provider migrates off price_extractor, and
+    # the failure is silent -- runs keep landing as "unknown" with 0 credits -- so
+    # it is worth being able to read the answer without reproducing a paid run.
+    _write_status(
+        "registered",
+        {
+            "runtime_price_capture": True,
+            "prompt_hook": True,
+            "server_credit_capture": server_credit_capture,
+        },
+    )
     LOGGER.info("Automatic credit tracking registered. Add pricing-table aliases to track nodes without adding a logger node.")
