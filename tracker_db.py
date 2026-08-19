@@ -4,7 +4,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -738,3 +738,89 @@ def format_summary(record: UsageRecord) -> str:
         f"Logged {record.partner_node_name} for project {record.project_name}: "
         f"{credits} credits estimated, approx ${usd}"
     )
+
+
+def pricing_coverage(window_hours: int = 24, db_path: Path = DB_PATH) -> dict[str, Any]:
+    """
+    What share of recent billable rows actually carry a price.
+
+    The tracker's failure mode is silence. When ComfyUI moves the cost somewhere
+    the tracker no longer reads, runs keep being logged -- with zero credits, and
+    nothing protests. That happened to every OpenAI node on 2026-08-06 and went
+    unnoticed for two weeks; the loss was not the unpriced credits so much as the
+    fortnight nobody knew.
+
+    One number makes it visible the same day. Rows from runs that did not complete
+    are excluded: those legitimately cost nothing, so counting them as unpriced
+    would bury the signal in noise.
+
+    Returns coverage None when there is nothing in the window, which is not the
+    same as zero coverage and must not be alerted on.
+    """
+    cutoff = (datetime.now().astimezone() - timedelta(hours=max(1, _safe_int(window_hours, 24)))).isoformat(
+        timespec="seconds"
+    )
+    empty = {"window_hours": window_hours, "rows": 0, "priced": 0, "unpriced": 0, "coverage": None}
+    try:
+        with sqlite3.connect(db_path, timeout=30) as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*), SUM(CASE WHEN estimated_credits > 0 THEN 1 ELSE 0 END)
+                FROM credit_usage
+                WHERE timestamp >= ?
+                  AND pricing_mode != 'execution_error_unconfirmed'
+                """,
+                (cutoff,),
+            ).fetchone()
+    except Exception as exc:
+        LOGGER.debug("Could not read pricing coverage: %s", exc)
+        return empty
+
+    total = _safe_int(row[0] if row else 0, 0)
+    priced = _safe_int(row[1] if row else 0, 0)
+    if total <= 0:
+        return empty
+
+    # Per node class, because that is the unit in which this fails. Providers move
+    # to a new cost-reporting mechanism one at a time, so a single provider going
+    # dark is a small dent in the overall ratio and no dent at all in a busy day:
+    # through the whole 2026-08 OpenAI outage the site-wide figure never dropped
+    # below 92%, while OpenAI itself was at 18%. Only the per-class view sees it.
+    by_class: list[dict[str, Any]] = []
+    try:
+        with sqlite3.connect(db_path, timeout=30) as connection:
+            for class_type, rows_n, priced_n in connection.execute(
+                """
+                SELECT node_class_type, COUNT(*), SUM(CASE WHEN estimated_credits > 0 THEN 1 ELSE 0 END)
+                FROM credit_usage
+                WHERE timestamp >= ?
+                  AND pricing_mode != 'execution_error_unconfirmed'
+                GROUP BY node_class_type
+                """,
+                (cutoff,),
+            ):
+                rows_n = _safe_int(rows_n, 0)
+                priced_n = _safe_int(priced_n, 0)
+                if rows_n <= 0:
+                    continue
+                by_class.append(
+                    {
+                        "class_type": _clean_text(class_type, "(unknown)"),
+                        "rows": rows_n,
+                        "priced": priced_n,
+                        "unpriced": rows_n - priced_n,
+                        "coverage": round(priced_n / rows_n, 4),
+                    }
+                )
+    except Exception as exc:
+        LOGGER.debug("Could not read per-class pricing coverage: %s", exc)
+
+    by_class.sort(key=lambda item: (item["coverage"], -item["rows"]))
+    return {
+        "window_hours": _safe_int(window_hours, 24),
+        "rows": total,
+        "priced": priced,
+        "unpriced": total - priced,
+        "coverage": round(priced / total, 4),
+        "by_class": by_class,
+    }

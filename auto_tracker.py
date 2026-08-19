@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from collections import defaultdict
@@ -26,10 +27,11 @@ try:
         log_credit_usage,
         log_credit_usage_with_estimate,
         make_dedupe_key,
+        pricing_coverage,
     )
     from .official_usage import remember_auth_from_prompt
 except ImportError:
-    from tracker_db import CREDITS_PER_USD, LOGGER, format_summary, has_dedupe_key, load_pricing_table, log_credit_usage, log_credit_usage_with_estimate, make_dedupe_key
+    from tracker_db import CREDITS_PER_USD, LOGGER, format_summary, has_dedupe_key, load_pricing_table, log_credit_usage, log_credit_usage_with_estimate, make_dedupe_key, pricing_coverage
     from official_usage import remember_auth_from_prompt
 
 
@@ -127,7 +129,37 @@ def _node_schema_id(node_cls: Any) -> str:
     return str(getattr(node_cls, "__name__", "") or node_cls)
 
 
+def is_serverless_worker() -> bool:
+    """
+    Whether this ComfyUI is a RunPod serverless worker rather than a workstation.
+
+    A worker is a different animal: it lives for one job, its usage_log.db dies
+    with the container, it has no dashboard viewer and no provider auth. Features
+    written for a long-lived desktop -- the official-usage autosync above all --
+    are at best wasted there and at worst a background thread doing network calls
+    inside a billing-critical container.
+    """
+    return bool((os.environ.get("RUNPOD_ENDPOINT_ID") or os.environ.get("RUNPOD_POD_ID") or "").strip())
+
+
+def _runpod_instance_name() -> str:
+    endpoint = (os.environ.get("RUNPOD_ENDPOINT_ID") or "").strip()
+    worker = (os.environ.get("RUNPOD_POD_ID") or "").strip()
+    parts = [part for part in (endpoint, worker) if part]
+    return "runpod:" + ":".join(parts) if parts else ""
+
+
 def _local_instance_name() -> str:
+    # RunPod first, and deliberately ahead of the config file: a worker has no
+    # instance_config.json (it is gitignored, so the image never gets one), and
+    # every row one produced was stamped the default "This ComfyUI" -- true,
+    # useless, and identical across every endpoint. The endpoint and worker ids
+    # are the only stable things a container knows about itself, and they are what
+    # make spend attributable per endpoint after the fact.
+    runpod_name = _runpod_instance_name()
+    if runpod_name:
+        return runpod_name
+
     try:
         data = json.loads(INSTANCE_CONFIG_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -137,6 +169,69 @@ def _local_instance_name() -> str:
     except Exception:
         pass
     return "This ComfyUI"
+
+
+# Coverage is checked at most this often, and only warns once per interval: the
+# check runs after a flush, and a busy box flushes many times a minute.
+COVERAGE_CHECK_INTERVAL_SECONDS = int(os.environ.get("COMFY_COVERAGE_CHECK_INTERVAL_SECONDS", "600") or 0)
+COVERAGE_WARN_BELOW = float(os.environ.get("COMFY_COVERAGE_WARN_BELOW", "0.8") or 0.8)
+# Below this many rows in the window the ratio is noise, not signal.
+COVERAGE_MIN_ROWS = 5
+_coverage_last_checked = 0.0
+_coverage_last: dict[str, Any] = {}
+
+
+def _check_pricing_coverage(force: bool = False) -> dict[str, Any]:
+    """
+    Watch how much of the recent work the tracker is actually managing to price.
+
+    This is the alarm the tracker never had. When ComfyUI moved API-node cost
+    reporting to a response header on 2026-08-06, pricing for every OpenAI node
+    silently fell to zero and stayed there for two weeks, because each individual
+    unpriced row looks exactly like a run that happened to be free. In aggregate
+    it does not: coverage went from ~100% to 0% overnight.
+    """
+    global _coverage_last_checked, _coverage_last
+    if COVERAGE_CHECK_INTERVAL_SECONDS <= 0:
+        return {}
+
+    now = time.monotonic()
+    if not force and now - _coverage_last_checked < COVERAGE_CHECK_INTERVAL_SECONDS:
+        return _coverage_last
+    _coverage_last_checked = now
+
+    try:
+        coverage = pricing_coverage()
+    except Exception as exc:
+        LOGGER.debug("Pricing coverage check failed: %s", exc)
+        return _coverage_last
+
+    _coverage_last = coverage
+
+    # Judged per node class, not site-wide. Providers migrate one at a time, so a
+    # whole provider can go dark while the overall ratio barely moves -- during the
+    # 2026-08 OpenAI outage the site-wide figure stayed above 92% every single day
+    # while OpenAI itself ran at 18%. A site-wide threshold would have watched that
+    # happen and said nothing.
+    starved = [
+        entry
+        for entry in coverage.get("by_class", [])
+        if entry.get("rows", 0) >= COVERAGE_MIN_ROWS and entry.get("coverage", 1.0) < COVERAGE_WARN_BELOW
+    ]
+    if starved:
+        for entry in starved[:5]:
+            LOGGER.warning(
+                "%s: only %.0f%% of the last %sh of runs got a price (%s of %s). Those runs still cost "
+                "money -- nothing is recording it. A sudden drop usually means ComfyUI changed how that "
+                "node reports cost.",
+                entry["class_type"],
+                entry["coverage"] * 100,
+                coverage.get("window_hours"),
+                entry["priced"],
+                entry["rows"],
+            )
+        _write_status("pricing_coverage_low", {**coverage, "starved": starved[:5]})
+    return coverage
 
 
 def _estimate_kling_video_usd(inputs: dict[str, Any]) -> float:
@@ -623,6 +718,39 @@ def _catalog_fallback_credits(entry: dict[str, Any] | None, inputs: dict[str, An
         usd *= max(1.0, len(text) / 1000.0) if text else 0.0
 
     return round(max(0.0, usd) * CREDITS_PER_USD, 4)
+
+
+def _comfyui_version() -> str:
+    try:
+        import comfyui_version
+
+        return str(getattr(comfyui_version, "__version__", "") or "unknown")
+    except Exception:
+        return "unknown"
+
+
+def _patch_target_report() -> dict[str, bool]:
+    """Which of the ComfyUI internals this tracker depends on are actually present."""
+    targets = {
+        "comfy_api_nodes.util.client._display_text": False,
+        "comfy_api_nodes.util.client._maybe_remember_credits_used": False,
+        "comfy_api_nodes.util.client._get_remembered_credits_used": False,
+        "comfy_execution.utils.get_executing_context": False,
+    }
+    try:
+        from comfy_api_nodes.util import client as api_client
+
+        for attr in ("_display_text", "_maybe_remember_credits_used", "_get_remembered_credits_used"):
+            targets[f"comfy_api_nodes.util.client.{attr}"] = hasattr(api_client, attr)
+    except Exception:
+        pass
+    try:
+        from comfy_execution.utils import get_executing_context  # noqa: F401
+
+        targets["comfy_execution.utils.get_executing_context"] = True
+    except Exception:
+        pass
+    return targets
 
 
 def _write_status(event: str, details: dict[str, Any] | None = None) -> None:
@@ -1540,6 +1668,20 @@ class AutomaticCreditTracker:
                     )
             self.logged_nodes.add(key)
             LOGGER.info(format_summary(record))
+            # A row that arrives here with nothing on it is not a free run, it is a
+            # run whose cost nobody captured -- and at INFO, in among every
+            # successful row, that reads as routine. Said plainly and at WARNING so
+            # the difference is legible in a log nobody reads closely.
+            if record.estimated_credits <= 0 and record.pricing_mode != "execution_error_unconfirmed":
+                LOGGER.warning(
+                    "No price captured for %s (node %s, prompt %s, mode %r). The run still cost money; "
+                    "this row records none of it.",
+                    record.node_class_type or record.partner_node_name,
+                    record.node_id,
+                    record.prompt_id,
+                    record.pricing_mode,
+                )
+            _check_pricing_coverage()
             _write_status(
                 "runtime_price_logged",
                 {
@@ -1779,12 +1921,32 @@ def register_auto_tracker() -> None:
     # the half that still works once a provider migrates off price_extractor, and
     # the failure is silent -- runs keep landing as "unknown" with 0 credits -- so
     # it is worth being able to read the answer without reproducing a paid run.
+    # Everything this tracker knows about cost it learns by patching private
+    # ComfyUI functions -- names with a leading underscore, which move without
+    # notice and took the OpenAI nodes down with them on 2026-08-06. The patches
+    # themselves cannot prevent that, but they can refuse to fail quietly: record
+    # which targets were found, against which ComfyUI, so "did the hooks take?"
+    # is a question with a written answer rather than a paid run to reproduce.
+    hooks = _patch_target_report()
+    missing = [name for name, present in hooks.items() if not present]
+    if missing:
+        LOGGER.warning(
+            "ComfyUI %s does not expose %s. Cost capture through those paths is inactive, "
+            "and runs relying on them will be logged with no price.",
+            _comfyui_version(),
+            ", ".join(missing),
+        )
     _write_status(
         "registered",
         {
             "runtime_price_capture": True,
             "prompt_hook": True,
             "server_credit_capture": server_credit_capture,
+            "comfyui_version": _comfyui_version(),
+            "instance_name": _local_instance_name(),
+            "serverless_worker": is_serverless_worker(),
+            "patch_targets": hooks,
+            "pricing_coverage": _check_pricing_coverage(force=True),
         },
     )
     LOGGER.info("Automatic credit tracking registered. Add pricing-table aliases to track nodes without adding a logger node.")
