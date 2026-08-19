@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,19 @@ except ImportError:
 
 
 OFFICIAL_API_BASE_URL = os.environ.get("COMFY_OFFICIAL_API_BASE_URL", "https://api.comfy.org").rstrip("/")
+
+# Some providers (Kling) report spend as `final_unit_deduction` in provider
+# "units" rather than Comfy credits. Calibrated empirically against 17 matched
+# Kling events: 1 unit == $0.14 == 29.54 credits. That calibration is
+# independent of the local estimator, which derives Kling cost from per-second
+# rates (see auto_tracker._kling_* helpers), so it is not circular.
+UNIT_DEDUCTION_USD = float(os.environ.get("COMFY_UNIT_DEDUCTION_USD", "0.14") or 0.14)
+
+# How spend on a row was determined, most to least authoritative.
+BASIS_OFFICIAL_CREDITS = "official_credits"  # API reported credits outright
+BASIS_UNIT_DEDUCTION = "unit_deduction"      # derived from final_unit_deduction
+BASIS_UNPRICED = "unpriced"                  # API returned no spend for this event
+
 OFFICIAL_USAGE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS official_usage_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,7 +43,8 @@ CREATE TABLE IF NOT EXISTS official_usage_events (
     credits REAL,
     usd REAL,
     raw_params TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    pricing_basis TEXT
 )
 """
 
@@ -44,6 +60,9 @@ def initialize_official_usage_table(db_path: Path = DB_PATH) -> None:
     with sqlite3.connect(db_path, timeout=30) as connection:
         connection.execute("PRAGMA busy_timeout = 30000")
         connection.execute(OFFICIAL_USAGE_TABLE_SQL)
+        existing = {row[1] for row in connection.execute("PRAGMA table_info(official_usage_events)")}
+        if "pricing_basis" not in existing:
+            connection.execute("ALTER TABLE official_usage_events ADD COLUMN pricing_basis TEXT")
         connection.commit()
 
 
@@ -160,9 +179,16 @@ def _first_text(params: dict[str, Any], *keys: str) -> str:
     return ""
 
 
-def _extract_credits(event_type: str, params: dict[str, Any]) -> float:
+def _extract_credits(event_type: str, params: dict[str, Any]) -> tuple[float, str]:
+    """Resolve an event's spend in Comfy credits, plus how it was determined.
+
+    Returns (credits, basis). A basis of BASIS_UNPRICED means the API reported no
+    spend for this event -- callers must not treat that as "cost nothing". Events
+    from before Comfy started returning `credits_used` are unpriced at the source
+    and cannot be recovered by re-syncing.
+    """
     if event_type != "api_usage_completed":
-        return 0.0
+        return 0.0, BASIS_UNPRICED
 
     for key in (
         "credits",
@@ -175,14 +201,20 @@ def _extract_credits(event_type: str, params: dict[str, Any]) -> float:
     ):
         credits = _safe_float(params.get(key), 0.0)
         if credits > 0:
-            return credits
-    return 0.0
+            return credits, BASIS_OFFICIAL_CREDITS
+
+    # Providers that bill in their own units instead of Comfy credits.
+    units = _safe_float(params.get("final_unit_deduction"), 0.0)
+    if units > 0 and CREDITS_PER_USD:
+        return round(units * UNIT_DEDUCTION_USD * CREDITS_PER_USD, 4), BASIS_UNIT_DEDUCTION
+
+    return 0.0, BASIS_UNPRICED
 
 
 def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
     params = event.get("params") if isinstance(event.get("params"), dict) else {}
     event_type = str(event.get("event_type") or "")
-    credits = _extract_credits(event_type, params)
+    credits, basis = _extract_credits(event_type, params)
     return {
         "event_id": str(event.get("event_id") or ""),
         "created_at": str(event.get("createdAt") or event.get("created_at") or ""),
@@ -192,6 +224,7 @@ def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
         "credits": credits,
         "usd": round(credits / CREDITS_PER_USD, 6) if credits and CREDITS_PER_USD else 0.0,
         "raw_params": json.dumps(params, ensure_ascii=True, sort_keys=True),
+        "pricing_basis": basis,
     }
 
 
@@ -241,6 +274,7 @@ def sync_official_usage_events(
     synced_at = datetime.now(timezone.utc).isoformat()
     fetched = 0
     inserted = 0
+    repriced = 0
     events_out: list[dict[str, Any]] = []
 
     try:
@@ -263,12 +297,35 @@ def sync_official_usage_events(
                     event = _normalize_event(raw_event)
                     if not event["event_id"]:
                         continue
-                    cursor = connection.execute(
+                    prior = connection.execute(
+                        "SELECT credits FROM official_usage_events WHERE event_id = ?",
+                        (event["event_id"],),
+                    ).fetchone()
+                    # Upsert rather than INSERT OR IGNORE: a re-sync must be able to
+                    # repair rows stored before the API reported spend. The CASE
+                    # guards keep a known price from being overwritten by a later
+                    # response that omits it.
+                    connection.execute(
                         """
-                        INSERT OR IGNORE INTO official_usage_events (
+                        INSERT INTO official_usage_events (
                             event_id, created_at, event_type, api_name, model,
-                            credits, usd, raw_params, synced_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            credits, usd, raw_params, synced_at, pricing_basis
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(event_id) DO UPDATE SET
+                            created_at = excluded.created_at,
+                            event_type = excluded.event_type,
+                            api_name = excluded.api_name,
+                            model = excluded.model,
+                            raw_params = excluded.raw_params,
+                            synced_at = excluded.synced_at,
+                            credits = CASE WHEN excluded.credits > 0
+                                THEN excluded.credits ELSE official_usage_events.credits END,
+                            usd = CASE WHEN excluded.credits > 0
+                                THEN excluded.usd ELSE official_usage_events.usd END,
+                            pricing_basis = CASE
+                                WHEN excluded.credits > 0 THEN excluded.pricing_basis
+                                WHEN official_usage_events.credits > 0 THEN official_usage_events.pricing_basis
+                                ELSE excluded.pricing_basis END
                         """,
                         (
                             event["event_id"],
@@ -280,9 +337,13 @@ def sync_official_usage_events(
                             event["usd"],
                             event["raw_params"],
                             synced_at,
+                            event["pricing_basis"],
                         ),
                     )
-                    inserted += int(cursor.rowcount or 0)
+                    if prior is None:
+                        inserted += 1
+                    elif _safe_float(prior[0], 0.0) <= 0 < event["credits"]:
+                        repriced += 1
                     fetched += 1
                     events_out.append(event)
                 connection.commit()
@@ -315,9 +376,89 @@ def sync_official_usage_events(
         "ok": True,
         "fetched": fetched,
         "inserted": inserted,
+        "repriced": repriced,
         "synced_at": synced_at,
         "auth": auth_status(),
         "events": events_out[:20],
+    }
+
+
+# Official usage was previously synced only when someone opened the dashboard and
+# clicked sync, so the table silently froze for two months. Run it on a timer
+# instead. Set COMFY_OFFICIAL_SYNC_INTERVAL_SECONDS=0 to disable.
+AUTOSYNC_INTERVAL_SECONDS = int(os.environ.get("COMFY_OFFICIAL_SYNC_INTERVAL_SECONDS", "1800") or 0)
+AUTOSYNC_STARTUP_DELAY_SECONDS = int(os.environ.get("COMFY_OFFICIAL_SYNC_STARTUP_DELAY_SECONDS", "120") or 0)
+_autosync_thread: threading.Thread | None = None
+_autosync_lock = threading.Lock()
+_autosync_last_result: dict[str, Any] = {}
+
+
+def _autosync_loop(interval_seconds: int) -> None:
+    # Auth is normally cached from the first Partner/API node run, so give
+    # ComfyUI a moment before the first attempt.
+    if AUTOSYNC_STARTUP_DELAY_SECONDS > 0:
+        time.sleep(AUTOSYNC_STARTUP_DELAY_SECONDS)
+
+    while True:
+        try:
+            if auth_status().get("ok"):
+                result = sync_official_usage_events(limit=100, max_pages=10)
+                _autosync_last_result.clear()
+                _autosync_last_result.update(
+                    {
+                        "ok": result.get("ok"),
+                        "fetched": result.get("fetched"),
+                        "inserted": result.get("inserted"),
+                        "repriced": result.get("repriced"),
+                        "error": result.get("error"),
+                        "at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+                if result.get("ok"):
+                    LOGGER.info(
+                        "Official usage auto-sync: fetched=%s inserted=%s repriced=%s",
+                        result.get("fetched"),
+                        result.get("inserted"),
+                        result.get("repriced"),
+                    )
+                else:
+                    LOGGER.warning("Official usage auto-sync failed: %s", result.get("error"))
+            else:
+                LOGGER.debug("Official usage auto-sync skipped: no Comfy account auth cached yet.")
+        except Exception as exc:  # never let the loop die
+            LOGGER.warning("Official usage auto-sync raised: %s", exc)
+        time.sleep(interval_seconds)
+
+
+def start_official_usage_autosync(interval_seconds: int | None = None) -> bool:
+    """Start the background sync thread once per process. Returns True if started."""
+    global _autosync_thread
+    interval = AUTOSYNC_INTERVAL_SECONDS if interval_seconds is None else int(interval_seconds)
+    if interval <= 0:
+        LOGGER.info("Official usage auto-sync disabled (interval <= 0).")
+        return False
+
+    with _autosync_lock:
+        if _autosync_thread is not None and _autosync_thread.is_alive():
+            return False
+        thread = threading.Thread(
+            target=_autosync_loop,
+            args=(interval,),
+            name="credit-tracker-official-usage-sync",
+            daemon=True,
+        )
+        _autosync_thread = thread
+        thread.start()
+    LOGGER.info("Official usage auto-sync started (every %ss).", interval)
+    return True
+
+
+def autosync_status() -> dict[str, Any]:
+    running = _autosync_thread is not None and _autosync_thread.is_alive()
+    return {
+        "running": running,
+        "interval_seconds": AUTOSYNC_INTERVAL_SECONDS,
+        "last_run": dict(_autosync_last_result),
     }
 
 
@@ -326,12 +467,19 @@ def official_usage_summary(limit: int = 20, db_path: Path = DB_PATH) -> dict[str
     limit = max(1, min(int(limit), 200))
     with sqlite3.connect(db_path, timeout=30) as connection:
         connection.row_factory = sqlite3.Row
+        # `unpriced_events` matters: those rows are events the API reported no
+        # spend for, not free work. Surfacing the split stops a partial total
+        # from being read as the full account spend.
         totals = connection.execute(
             """
             SELECT
                 COUNT(*) AS total_events,
                 ROUND(COALESCE(SUM(credits), 0), 4) AS total_credits,
                 ROUND(COALESCE(SUM(usd), 0), 4) AS total_usd,
+                SUM(CASE WHEN credits > 0 THEN 1 ELSE 0 END) AS priced_events,
+                SUM(CASE WHEN COALESCE(credits, 0) <= 0 THEN 1 ELSE 0 END) AS unpriced_events,
+                MIN(created_at) AS first_event_at,
+                MAX(created_at) AS last_event_at,
                 MAX(synced_at) AS last_synced_at
             FROM official_usage_events
             WHERE event_type = 'api_usage_completed'
@@ -365,6 +513,7 @@ def official_usage_summary(limit: int = 20, db_path: Path = DB_PATH) -> dict[str
 
     return {
         "auth": auth_status(),
+        "autosync": autosync_status(),
         "totals": dict(totals),
         "by_api": [dict(row) for row in by_api],
         "recent": [dict(row) for row in recent],

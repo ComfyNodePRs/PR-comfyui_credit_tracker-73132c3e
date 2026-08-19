@@ -26,6 +26,13 @@ try:
 except Exception as exc:
     print(f"[ComfyUI-Credit-Tracker] Failed to register dashboard routes: {exc}")
 
+try:
+    from .official_usage import start_official_usage_autosync
+
+    start_official_usage_autosync()
+except Exception as exc:
+    print(f"[ComfyUI-Credit-Tracker] Failed to start official usage auto-sync: {exc}")
+
 WEB_DIRECTORY = "./web"
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

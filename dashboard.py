@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import csv
 import io
 import json
@@ -115,10 +116,40 @@ def _clean_date(value: Any) -> str:
     return candidate
 
 
+def _clean_month(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    candidate = text[:7]
+    try:
+        datetime.strptime(candidate, "%Y-%m")
+    except ValueError:
+        return ""
+    return candidate
+
+
+def _month_bounds(month: str) -> tuple[str, str]:
+    """First and last calendar day of a YYYY-MM month, correct for leap years."""
+    parsed = datetime.strptime(month, "%Y-%m")
+    last_day = calendar.monthrange(parsed.year, parsed.month)[1]
+    return f"{month}-01", f"{month}-{last_day:02d}"
+
+
+def _month_label(month: str) -> str:
+    try:
+        return datetime.strptime(month, "%Y-%m").strftime("%B %Y")
+    except ValueError:
+        return month
+
+
 def _date_filter_bounds(params: dict[str, str]) -> tuple[str, str]:
     exact_day = _clean_date(params.get("day") or params.get("date"))
     if exact_day:
         return exact_day, exact_day
+
+    month = _clean_month(params.get("month"))
+    if month:
+        return _month_bounds(month)
 
     date_from = _clean_date(params.get("from"))
     date_to = _clean_date(params.get("to"))
@@ -144,8 +175,19 @@ def _date_filter_payload(params: dict[str, str]) -> dict[str, Any]:
     date_from, date_to = _date_filter_bounds(params)
     exact_day = date_from if date_from and date_from == date_to else ""
     days = str(params.get("days") or "").strip()
+    month = _clean_month(params.get("month"))
+    if not month and not days and date_from and date_to and not exact_day:
+        # A plain from/to pair covering one whole calendar month is still a
+        # month, so bookmarked and legacy URLs get the same label. Rolling
+        # "last N days" windows are excluded even when they happen to line up
+        # with a month exactly (e.g. days=31 asked for on the 31st).
+        candidate = date_from[:7]
+        if (date_from, date_to) == _month_bounds(candidate):
+            month = candidate
     if exact_day:
         label = exact_day
+    elif month:
+        label = _month_label(month)
     elif date_from and date_to:
         label = f"{date_from} to {date_to}"
     elif date_from:
@@ -160,6 +202,8 @@ def _date_filter_payload(params: dict[str, str]) -> dict[str, Any]:
         "from": date_from,
         "to": date_to,
         "single_day": exact_day,
+        "month": month,
+        "month_label": _month_label(month) if month else "",
         "label": label,
     }
 
@@ -1486,7 +1530,43 @@ def _summary_payload(params: dict[str, str]) -> dict[str, Any]:
             values,
         ).fetchall()
 
+        # Months are listed independently of the active date filter (otherwise
+        # picking a month would collapse the list to that one month), but they
+        # honour every other filter so the counts match what selecting the
+        # month actually shows.
+        month_where_sql, month_values = _query_filters(
+            {
+                key: value
+                for key, value in params.items()
+                if key not in {"day", "date", "month", "from", "to", "days"}
+            }
+        )
+
         filter_options = {
+            "months": [
+                {
+                    "value": row["month"],
+                    "label": _month_label(row["month"]),
+                    "runs": int(row["total_runs"] or 0),
+                    "credits": float(row["total_estimated_credits"] or 0.0),
+                    "usd": float(row["total_estimated_usd"] or 0.0),
+                }
+                for row in connection.execute(
+                    f"""
+                    SELECT
+                        substr({LOCAL_DATE_SQL}, 1, 7) AS month,
+                        COUNT(*) AS total_runs,
+                        ROUND(COALESCE(SUM(estimated_credits), 0), 4) AS total_estimated_credits,
+                        ROUND(COALESCE(SUM(estimated_usd), 0), 4) AS total_estimated_usd
+                    FROM credit_usage
+                    {month_where_sql}
+                    GROUP BY month
+                    HAVING month IS NOT NULL AND length(month) = 7
+                    ORDER BY month DESC
+                    """,
+                    month_values,
+                ).fetchall()
+            ],
             "projects": [
                 row[0]
                 for row in connection.execute(
@@ -1783,6 +1863,64 @@ def _is_peer_sync_authorized(request, payload: dict[str, Any]) -> bool:
     return header_token == PEER_SYNC_TOKEN or payload_token == PEER_SYNC_TOKEN
 
 
+def _breakdown_payload(params: dict[str, str]) -> dict[str, Any]:
+    """Flat month/project/partner/model aggregate behind the Monthly Report tab.
+
+    Date params are deliberately ignored: the report carries its own month rail
+    and always needs the full history to draw it. Every other filter is honoured
+    so the report agrees with the dashboard whenever those filters are set.
+    """
+    scoped = {
+        key: value
+        for key, value in params.items()
+        if key not in {"day", "date", "month", "from", "to", "days"}
+    }
+    where_sql, values = _query_filters(scoped)
+
+    with _connect() as connection:
+        rows = connection.execute(
+            f"""
+            SELECT
+                substr({LOCAL_DATE_SQL}, 1, 7)       AS month,
+                TRIM(COALESCE(project_name, ''))      AS project,
+                TRIM(COALESCE(partner_node_name, '')) AS partner,
+                TRIM(COALESCE(model_name, ''))        AS model,
+                COUNT(*)                                       AS runs,
+                ROUND(COALESCE(SUM(estimated_credits), 0), 4)  AS credits,
+                ROUND(COALESCE(SUM(estimated_usd), 0), 4)      AS usd
+            FROM credit_usage
+            {where_sql}
+            GROUP BY month, project, partner, model
+            HAVING month IS NOT NULL AND length(month) = 7
+            ORDER BY month DESC, usd DESC
+            """,
+            values,
+        ).fetchall()
+        raw_rows = connection.execute("SELECT COUNT(*) FROM credit_usage").fetchone()[0]
+
+    data = [
+        {
+            "month": row["month"],
+            # Blank names are labelled rather than dropped, so the report's
+            # totals always reconcile with the dashboard's.
+            "project": row["project"] or "(unassigned)",
+            "partner": row["partner"] or "(unspecified)",
+            "model": row["model"] or "(unspecified)",
+            "runs": int(row["runs"] or 0),
+            "credits": float(row["credits"] or 0.0),
+            "usd": float(row["usd"] or 0.0),
+        }
+        for row in rows
+    ]
+    months = sorted({row["month"] for row in data}, reverse=True)
+    return {
+        "credits_per_usd": CREDITS_PER_USD,
+        "raw_rows": int(raw_rows or 0),
+        "months": [{"value": m, "label": _month_label(m)} for m in months],
+        "rows": data,
+    }
+
+
 def _dashboard_html() -> str:
     return """<!doctype html>
 <html lang="en">
@@ -1805,11 +1943,103 @@ def _dashboard_html() -> str:
     .export-options a { color: #121827; text-decoration: none; padding: 9px 10px; border-radius: 6px; font-size: 14px; }
     .export-options a:hover { background: #f1f5fb; }
     .filter-bar { display: grid; grid-template-columns: minmax(150px, 180px) minmax(260px, auto) minmax(160px, 1fr) minmax(190px, 1.2fr) minmax(150px, 180px) 90px 92px; gap: 10px; align-items: end; }
+    /* Any author `display` rule beats the UA sheet's styling for [hidden], so
+       elements like `label` (display: grid below) would ignore the attribute
+       entirely. One global rule keeps hidden meaning hidden everywhere. */
+    [hidden] { display: none !important; }
     .range-inputs { display: grid; }
-    .range-inputs[hidden] { display: none; }
     .custom-range { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .custom-range[hidden] { display: none; }
+    .month-field { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+    .month-step { display: grid; grid-template-columns: 34px 34px; gap: 6px; }
+    .month-step button { padding: 0; font-size: 18px; line-height: 1; }
+    .month-step button:disabled { opacity: .4; cursor: not-allowed; }
     .cards, .grid { display: grid; gap: 16px; }
+
+    /* ---------- Monthly Report tab ----------
+       Everything here is namespaced (.rep-*) or scoped under #reportPanel so it
+       cannot collide with the dashboard's global table/label/button rules. */
+    .tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid #dbe3ef; }
+    .tabs .tab {
+      height: 38px; padding: 0 16px; font-size: 14px; font-weight: 800; cursor: pointer;
+      background: transparent; color: #64748b; border: 0; border-bottom: 2px solid transparent;
+      border-radius: 0; margin-bottom: -1px;
+    }
+    .tabs .tab:hover { color: #276fe0; }
+    .tabs .tab[aria-selected="true"] { color: #276fe0; border-bottom-color: #276fe0; }
+    #reportPanel { display: grid; gap: 16px; }
+    /* Grid items default to min-width:auto, which lets a wide table stretch the
+       whole panel past the viewport instead of scrolling inside .rep-scroll. */
+    #reportPanel > * { min-width: 0; }
+    #reportPanel .rep-scroll, #reportPanel .rep-grp .inner { min-width: 0; }
+    .rep-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+    .rep-title { margin: 0; font-size: 22px; }
+    .rep-lede { margin: 6px 0 0; color: #526177; font-size: 14px; max-width: 74ch; }
+    .rep-actions { display: flex; align-items: center; gap: 10px; }
+    .rep-stamp { color: #64748b; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .rep-stamp.stale { color: #b45309; font-weight: 800; }
+    .rep-rail { display: flex; flex-wrap: wrap; gap: 10px; }
+    /* The global button rule makes these inline-grid, so the label and the count
+       stack. Size to content instead of a fixed height, or the two lines get
+       squeezed against the border. */
+    .rep-rail button {
+      height: auto; min-height: 0; padding: 10px 20px; gap: 4px; line-height: 1.2;
+      font-size: 13px; font-weight: 800; cursor: pointer;
+      border-radius: 999px; background: #fff; color: #526177; border: 1px solid #cfd8e6;
+    }
+    .rep-rail button:hover { border-color: #276fe0; color: #276fe0; }
+    .rep-rail button[aria-pressed="true"] { background: #276fe0; color: #fff; border-color: #276fe0; }
+    .rep-rail button .n { font-size: 11px; opacity: .72; margin-left: 0; font-variant-numeric: tabular-nums; }
+    .rep-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+    .rep-kpi { background: #fff; border: 1px solid #dbe3ef; border-radius: 8px; padding: 14px 16px; }
+    .rep-kpi span { display: block; color: #64748b; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; }
+    .rep-kpi strong { display: block; margin-top: 7px; font-size: 27px; font-weight: 900; line-height: 1.1; font-variant-numeric: tabular-nums; }
+    .rep-kpi small { display: block; margin-top: 5px; color: #526177; font-size: 12px; }
+    .rep-kpi.money strong { color: #b45309; }
+    .rep-kpi.vol strong { color: #0f3f9b; }
+    .rep-scroll { overflow-x: auto; }
+    /* The dashboard sets table-layout: fixed globally; report tables need to
+       size to their content instead. */
+    .rep-table { table-layout: auto; }
+    .rep-table th { color: #64748b; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }
+    .rep-table th.sortable { cursor: pointer; user-select: none; }
+    .rep-table th.sortable:hover { color: #276fe0; }
+    .rep-table th[aria-sort] { color: #276fe0; }
+    .rep-table td { vertical-align: middle; }
+    .rep-table td.num, .rep-table th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .rep-table td.money { color: #b45309; font-weight: 800; }
+    .rep-table td.sub { color: #64748b; font-size: 12.5px; }
+    .rep-table tbody tr:hover { background: #f8fafd; }
+    .rep-table tfoot td { font-weight: 900; background: #f8fafd; border-top: 1.5px solid #dbe3ef; }
+    .rep-table tfoot td.money { color: #b45309; }
+    .rep-bar { position: relative; min-width: 84px; }
+    .rep-bar i { position: absolute; left: 12px; bottom: 3px; height: 3px; background: #276fe0; border-radius: 2px; }
+    .rep-bar u { position: absolute; left: 12px; right: 12px; bottom: 3px; height: 3px; background: #e2e8f0; border-radius: 2px; }
+    .rep-chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 800; background: #eaf1fd; color: #276fe0; font-variant-numeric: tabular-nums; }
+    .rep-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 12px 18px; border-bottom: 1px solid #dbe3ef; }
+    .rep-toolbar input { min-width: 240px; }
+    .rep-grp { border-bottom: 1px solid #edf1f6; }
+    .rep-grp:last-child { border-bottom: 0; }
+    .rep-grp > summary {
+      display: grid; grid-template-columns: 14px 1fr auto auto auto auto; gap: 12px;
+      align-items: center; padding: 10px 18px; cursor: pointer; list-style: none;
+    }
+    .rep-grp > summary::-webkit-details-marker { display: none; }
+    .rep-grp > summary:hover, .rep-grp[open] > summary { background: #f8fafd; }
+    .rep-grp > summary .tw { color: #94a3b8; font-size: 10px; transition: transform .15s; }
+    .rep-grp[open] > summary .tw { transform: rotate(90deg); }
+    .rep-grp > summary .pn { font-weight: 800; font-size: 14px; overflow-wrap: anywhere; }
+    .rep-grp > summary .mt { font-size: 12.5px; color: #64748b; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .rep-grp > summary .mt.money { color: #b45309; font-weight: 800; }
+    .rep-grp .inner { padding: 0 16px 14px 32px; background: #fbfdff; }
+    .rep-grp .inner .rep-table { font-size: 13px; }
+    .rep-grp .inner .rep-table th, .rep-grp .inner .rep-table td { padding: 7px 10px; }
+    .rep-empty { padding: 24px 18px; color: #64748b; font-size: 14px; }
+    .rep-meth { margin: 0; padding: 14px 18px 18px 36px; color: #526177; font-size: 13.5px; display: grid; gap: 6px; }
+    @media (max-width: 900px) {
+      .rep-grp > summary { grid-template-columns: 14px 1fr auto; row-gap: 4px; }
+      .rep-grp > summary .mt.hide-s { display: none; }
+      .rep-grp .inner { padding-left: 16px; }
+    }
     label { display: grid; gap: 5px; font-size: 11px; font-weight: 800; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
     input, select, button, a.button { height: 36px; border: 1px solid #cfd8e6; border-radius: 7px; background: #fff; color: #121827; padding: 0 10px; font-size: 14px; box-sizing: border-box; }
     button, a.button { display: inline-grid; place-items: center; background: #276fe0; color: #fff; border-color: #276fe0; text-decoration: none; cursor: pointer; font-weight: 800; }
@@ -1833,7 +2063,6 @@ def _dashboard_html() -> str:
     .warning-icon { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 999px; background: #e2e8f0; color: #64748b; font-weight: 900; margin-right: 8px; }
     .warning-card.active .warning-icon { background: #f59e0b; color: #fff; }
     .project-overview { margin-bottom: 18px; overflow: hidden; }
-    .project-overview[hidden] { display: none; }
     .project-summary { display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr)); gap: 12px; padding: 18px; border-bottom: 1px solid #edf1f6; }
     .project-metric { border: 1px solid #e2e8f0; border-radius: 7px; padding: 12px; background: #fbfdff; min-height: 78px; }
     .project-metric span { display: block; color: #64748b; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px; }
@@ -1942,7 +2171,11 @@ def _dashboard_html() -> str:
         <button class="ghost" onclick="syncPricing(this)">Sync Pricing</button>
       </div>
     </div>
-    <div class="filter-bar">
+    <nav class="tabs" role="tablist" aria-label="Views">
+      <button type="button" class="tab" id="tabDashboard" role="tab" aria-selected="true" onclick="switchTab('dashboard')">Dashboard</button>
+      <button type="button" class="tab" id="tabReport" role="tab" aria-selected="false" onclick="switchTab('report')">Monthly Report</button>
+    </nav>
+    <div class="filter-bar" id="filterBar">
       <label>Date Range
         <select id="dateRange" onchange="handleDateRangeChange()">
           <option value="all">All Time</option>
@@ -1951,11 +2184,21 @@ def _dashboard_html() -> str:
           <option value="7">Last 7 Days</option>
           <option value="30">Last 30 Days</option>
           <option value="month">This Month</option>
+          <option value="specificMonth">Specific Month</option>
           <option value="custom">Custom Range...</option>
         </select>
       </label>
       <div class="range-inputs" id="rangeInputs" hidden>
         <label id="singleDayField" hidden>Day <input id="day" type="date" onchange="loadData()"></label>
+        <div class="month-field" id="specificMonthField" hidden>
+          <label>Month
+            <select id="specificMonth" onchange="loadData()"></select>
+          </label>
+          <div class="month-step">
+            <button type="button" class="ghost compact" id="monthPrev" onclick="stepMonth(1)" title="Previous month with data">&#8249;</button>
+            <button type="button" class="ghost compact" id="monthNext" onclick="stepMonth(-1)" title="Next month with data">&#8250;</button>
+          </div>
+        </div>
         <div class="custom-range" id="customRange" hidden>
           <label>From <input id="from" type="date" onchange="loadData()"></label>
           <label>To <input id="to" type="date" onchange="loadData()"></label>
@@ -1969,6 +2212,7 @@ def _dashboard_html() -> str:
     </div>
   </header>
   <main>
+    <div id="dashboardPanel">
     <div class="cards">
       <div class="card network-card">
         <span class="label">Network Credits Spent</span>
@@ -2037,6 +2281,52 @@ def _dashboard_html() -> str:
       <section class="wide"><div class="section-head"><h2>Recent Runs</h2><button class="ghost compact" id="toggleRecent" onclick="toggleRecent()">View All</button></div><table id="recent"></table></section>
       <details class="wide collapsible-section" id="pricingDetails"><summary>Official Pricing Cache</summary><table id="pricing"></table></details>
     </div>
+    </div>
+
+    <div id="reportPanel" hidden>
+      <div class="rep-head">
+        <div>
+          <h2 class="rep-title">Monthly spend, by model and by project</h2>
+          <p class="rep-lede">Every partner/API node call counted as one task. Pick a period to re-cut the tables below; the month table always shows the full history.</p>
+        </div>
+        <div class="rep-actions">
+          <span class="rep-stamp" id="repStamp">Loading&hellip;</span>
+          <button type="button" class="ghost compact" onclick="loadReport(true)">Refresh</button>
+        </div>
+      </div>
+      <nav class="rep-rail" id="repRail" aria-label="Reporting period"></nav>
+      <div class="rep-kpis" id="repKpis"></div>
+
+      <section class="wide rep-section">
+        <div class="section-head"><h2>Spend by month</h2><span class="badge">Full history</span></div>
+        <div class="rep-scroll"><table class="rep-table" id="repMonth"></table></div>
+      </section>
+
+      <section class="wide rep-section">
+        <div class="section-head"><h2>Spend by model</h2><span class="badge" id="repModelScope">All time</span></div>
+        <div class="rep-scroll"><table class="rep-table" id="repModel"></table></div>
+      </section>
+
+      <section class="wide rep-section">
+        <div class="section-head"><h2>Spend by project</h2><span class="badge" id="repProjectScope">All time</span></div>
+        <div class="rep-scroll"><table class="rep-table" id="repProject"></table></div>
+      </section>
+
+      <section class="wide rep-section">
+        <div class="section-head"><h2>Models used per project</h2><span class="badge" id="repGroupCount">0 projects</span></div>
+        <div class="rep-toolbar">
+          <input id="repSearch" type="search" placeholder="Filter projects or models..." aria-label="Filter projects">
+          <button type="button" class="ghost compact" onclick="repExpand(true)">Expand all</button>
+          <button type="button" class="ghost compact" onclick="repExpand(false)">Collapse all</button>
+        </div>
+        <div id="repGroups"></div>
+      </section>
+
+      <section class="wide rep-section">
+        <div class="section-head"><h2>How these numbers are counted</h2></div>
+        <ul class="rep-meth" id="repMeth"></ul>
+      </section>
+    </div>
   </main>
   <script>
     const fmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
@@ -2052,6 +2342,7 @@ def _dashboard_html() -> str:
       { resolution: "720p", audio: "audio off", rate: 0.084 },
     ];
     let lastDashboardData = null;
+    let availableMonths = [];
     let showAllRecent = false;
     let showAllNetworkRecent = false;
     let showAllExpensive = false;
@@ -2082,6 +2373,11 @@ def _dashboard_html() -> str:
         const now = new Date();
         q.set("from", localDateValue(new Date(now.getFullYear(), now.getMonth(), 1)));
         q.set("to", today);
+      } else if (range === "specificMonth") {
+        // The server derives the exact first/last day from this, so the API,
+        // the CSV exports and a bookmarked URL can never disagree.
+        const monthValue = document.getElementById("specificMonth").value.trim();
+        if (monthValue) q.set("month", monthValue);
       } else if (range === "custom") {
         for (const id of ["from", "to"]) {
           const value = document.getElementById(id).value.trim();
@@ -2096,13 +2392,53 @@ def _dashboard_html() -> str:
     }
     function handleDateRangeChange() {
       const range = document.getElementById("dateRange").value;
-      document.getElementById("rangeInputs").hidden = range !== "day" && range !== "custom";
+      document.getElementById("rangeInputs").hidden = range !== "day" && range !== "custom" && range !== "specificMonth";
       document.getElementById("singleDayField").hidden = range !== "day";
+      document.getElementById("specificMonthField").hidden = range !== "specificMonth";
       document.getElementById("customRange").hidden = range !== "custom";
       if (range === "day" && !document.getElementById("day").value) {
         document.getElementById("day").value = localDateValue();
       }
+      if (range === "specificMonth") {
+        const select = document.getElementById("specificMonth");
+        // Default to the newest month that actually has data, not to "now",
+        // so switching to this range never lands on an empty screen.
+        if (!select.value && availableMonths.length) {
+          select.value = availableMonths[0].value;
+        }
+      }
       loadData();
+    }
+    function stepMonth(offset) {
+      const select = document.getElementById("specificMonth");
+      const index = availableMonths.findIndex(m => m.value === select.value);
+      if (index < 0) return;
+      const next = availableMonths[index + offset];
+      if (!next) return;
+      select.value = next.value;
+      loadData();
+    }
+    function renderMonthOptions(months) {
+      availableMonths = (months || []).filter(m => m && m.value);
+      const select = document.getElementById("specificMonth");
+      const current = select.value;
+      if (!availableMonths.length) {
+        select.innerHTML = `<option value="">No recorded months</option>`;
+      } else {
+        select.innerHTML = availableMonths.map(m => {
+          const runs = Number(m.runs || 0);
+          return `<option value="${esc(m.value)}">${esc(m.label)} &mdash; ${fmt.format(runs)} run${runs === 1 ? "" : "s"}</option>`;
+        }).join("");
+        // Keep a month the user picked that has since dropped out of the list,
+        // so the view never silently jumps to a different month.
+        if (current && !availableMonths.some(m => m.value === current)) {
+          select.insertAdjacentHTML("afterbegin", `<option value="${esc(current)}">${esc(current)} &mdash; 0 runs</option>`);
+        }
+        select.value = current || availableMonths[0].value;
+      }
+      const index = availableMonths.findIndex(m => m.value === select.value);
+      document.getElementById("monthPrev").disabled = index < 0 || index + 1 >= availableMonths.length;
+      document.getElementById("monthNext").disabled = index <= 0;
     }
     function toggleExportMenu(event) {
       event.stopPropagation();
@@ -2227,6 +2563,7 @@ def _dashboard_html() -> str:
       select.value = current;
     }
     function updateFilterOptions(options) {
+      renderMonthOptions(options.months || []);
       setSelectOptions("project", options.projects || [], "All projects");
       setSelectOptions("partner", options.partners || [], "All nodes");
       setSelectOptions("source", options.sources || [], "All sources");
@@ -2356,9 +2693,13 @@ def _dashboard_html() -> str:
       const sortedRows = [...rows].sort((a, b) => String(b.day || "").localeCompare(String(a.day || "")));
 
       badge.textContent = range.single_day ? "Specific Day" : (range.label || "All Time");
-      badge.className = `badge ${range.single_day ? "online" : ""}`;
+      badge.className = `badge ${range.single_day || range.month ? "online" : ""}`;
       if (range.single_day) {
         status.innerHTML = `Daily total for <strong>${esc(range.single_day)}</strong>: <strong>${fmt.format(totalCredits)}</strong> credits / <strong>${money.format(totalUsd)}</strong> across <strong>${fmt.format(totalRuns)}</strong> run(s).`;
+      } else if (range.month) {
+        const daysInMonth = Number(String(range.to || "").slice(8, 10)) || 0;
+        const activeDays = rows.filter(r => Number(r.total_runs || 0) > 0).length;
+        status.innerHTML = `<strong>${esc(range.label)}</strong> (${esc(range.from)} to ${esc(range.to)}): <strong>${fmt.format(totalCredits)}</strong> credits / <strong>${money.format(totalUsd)}</strong> across <strong>${fmt.format(totalRuns)}</strong> run(s) on <strong>${fmt.format(activeDays)}</strong> of ${daysInMonth} day(s).`;
       } else {
         status.innerHTML = `Daily spend grouped by stored local calendar date. Active range: <strong>${esc(range.label || "All time")}</strong>.`;
       }
@@ -2800,7 +3141,382 @@ def _dashboard_html() -> str:
       table("pricing", ["Provider", "Product", "Configuration", "Credits", "Unit", "Category"], pricingData.rows || [], r => `<tr><td>${trunc(r.provider, 20)}</td><td>${trunc(r.product_name, 28)}</td><td>${trunc(r.configuration, 32)}</td><td class="num">${fmt.format(r.credits)}</td><td>${esc(r.unit)}</td><td>${esc(r.category)}</td></tr>`);
       renderRecentRuns(data);
     }
-    window.addEventListener("resize", () => loadData());
+    /* ---------- Monthly Report tab ---------- */
+    let reportData = null;
+    let repScope = "ALL";
+    let repLoading = false;
+    const repSort = { model: { key: "usd", dir: -1 }, project: { key: "usd", dir: -1 } };
+    const money3 = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 3 });
+    const pct1 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+    /* Auto-refresh runs only while the Report tab is open AND the browser tab is
+       in the foreground. Many machines keep this dashboard open, and the
+       breakdown query is a full scan, so background tabs must cost nothing. */
+    const REPORT_POLL_MS = 30000;
+    let repTimer = null;
+    let repLastLoaded = 0;
+
+    const repVisible = () =>
+      !document.getElementById("reportPanel").hidden && document.visibilityState === "visible";
+
+    function repStartPolling() {
+      if (repTimer !== null || !repVisible()) return;
+      repTimer = setInterval(() => {
+        if (!repVisible()) { repStopPolling(); return; }
+        loadReport(true);
+      }, REPORT_POLL_MS);
+    }
+    function repStopPolling() {
+      if (repTimer === null) return;
+      clearInterval(repTimer);
+      repTimer = null;
+    }
+    function repUpdateStamp() {
+      const el = document.getElementById("repStamp");
+      if (!el) return;
+      if (!repLastLoaded) { el.textContent = "Loading…"; return; }
+      const age = Math.round((Date.now() - repLastLoaded) / 1000);
+      const time = new Date(repLastLoaded).toLocaleTimeString();
+      el.textContent = age < 60 ? `Updated ${time}` : `Updated ${time} (${Math.floor(age / 60)}m ago)`;
+      // Only flag staleness once polling has clearly stopped keeping up.
+      el.classList.toggle("stale", age > REPORT_POLL_MS / 1000 * 3);
+    }
+    // Keep the age readable between polls without refetching anything.
+    setInterval(repUpdateStamp, 10000);
+
+    document.addEventListener("visibilitychange", () => {
+      if (repVisible()) { loadReport(true); repStartPolling(); }
+      else repStopPolling();
+    });
+
+    function switchTab(name) {
+      const isReport = name === "report";
+      document.getElementById("dashboardPanel").hidden = isReport;
+      document.getElementById("reportPanel").hidden = !isReport;
+      document.getElementById("filterBar").hidden = isReport;
+      document.getElementById("tabDashboard").setAttribute("aria-selected", String(!isReport));
+      document.getElementById("tabReport").setAttribute("aria-selected", String(isReport));
+      if (isReport) {
+        if (!reportData) loadReport(); else repUpdateStamp();
+        repStartPolling();
+      } else {
+        repStopPolling();
+      }
+    }
+
+    async function loadReport(force) {
+      if (repLoading) return;
+      if (reportData && !force) { renderReport(); return; }
+      repLoading = true;
+      try {
+        const response = await fetch("/credit-tracker/api/breakdown");
+        reportData = await response.json();
+        // A month that vanished (filters changed, data pruned) must not leave
+        // the rail pointing at an empty scope.
+        if (repScope !== "ALL" && !(reportData.months || []).some(m => m.value === repScope)) repScope = "ALL";
+        repLastLoaded = Date.now();
+        renderReport();
+        repUpdateStamp();
+      } catch (err) {
+        // A failed poll must not wipe a report that is already on screen.
+        if (!reportData) {
+          document.getElementById("repGroups").innerHTML =
+            `<div class="rep-empty">Could not load the report: ${esc(err)}</div>`;
+        }
+        const stamp = document.getElementById("repStamp");
+        if (stamp) { stamp.textContent = "Update failed — retrying"; stamp.classList.add("stale"); }
+      } finally {
+        repLoading = false;
+      }
+    }
+
+    const repRows = () => repScope === "ALL"
+      ? (reportData.rows || [])
+      : (reportData.rows || []).filter(r => r.month === repScope);
+    const repSum = (rows, f) => rows.reduce((a, r) => a + f(r), 0);
+    const repLabel = () => repScope === "ALL"
+      ? "All time"
+      : (((reportData.months || []).find(m => m.value === repScope) || {}).label || repScope);
+
+    function repRollup(rows, keyFn) {
+      const map = new Map();
+      for (const r of rows) {
+        const k = keyFn(r);
+        let e = map.get(k);
+        if (!e) { e = { key: k, runs: 0, credits: 0, usd: 0, models: new Set(), projects: new Set(), partners: new Set() }; map.set(k, e); }
+        e.runs += r.runs; e.credits += r.credits; e.usd += r.usd;
+        e.models.add(r.model); e.projects.add(r.project); e.partners.add(r.partner);
+      }
+      return [...map.values()];
+    }
+
+    function repBar(share) {
+      const w = Math.max(0, Math.min(100, share)) / 100;
+      return `${pct1.format(share)}%<u></u><i style="width:calc((100% - 24px) * ${w.toFixed(4)})"></i>`;
+    }
+
+    function repHead(cols, tableKey) {
+      const st = tableKey ? repSort[tableKey] : null;
+      return cols.map(c => {
+        const cls = [c.num ? "num" : "", c.sort ? "sortable" : ""].filter(Boolean).join(" ");
+        const active = st && c.sort && st.key === c.sort;
+        const aria = active ? ` aria-sort="${st.dir === -1 ? "descending" : "ascending"}"` : "";
+        const ds = c.sort ? ` data-repsort="${c.sort}" data-reptable="${tableKey}"` : "";
+        const mark = active ? (st.dir === 1 ? " &#9650;" : " &#9660;") : "";
+        return `<th class="${cls}"${aria}${ds}>${c.label}${mark}</th>`;
+      }).join("");
+    }
+
+    function repApplySort(list, st) {
+      return list.sort((a, b) => {
+        const av = a[st.key], bv = b[st.key];
+        if (typeof av === "string") return st.dir * av.localeCompare(bv);
+        return st.dir * (av - bv);
+      });
+    }
+
+    function repRenderMonths() {
+      const all = repRollup(reportData.rows || [], r => r.month).sort((a, b) => b.key.localeCompare(a.key));
+      const grand = { runs: repSum(all, r => r.runs), credits: repSum(all, r => r.credits), usd: repSum(all, r => r.usd) };
+      const nameOf = m => (((reportData.months || []).find(x => x.value === m) || {}).label || m);
+      const cols = [{ label: "Month" }, { label: "Tasks", num: true }, { label: "Credits", num: true },
+        { label: "USD", num: true }, { label: "Avg / Task", num: true }, { label: "Projects", num: true },
+        { label: "Models", num: true }, { label: "Share", num: true }];
+      const body = all.map(m => {
+        const share = grand.usd ? (m.usd / grand.usd) * 100 : 0;
+        return `<tr${m.key === repScope ? ' style="font-weight:800"' : ""}>
+          <td>${esc(nameOf(m.key))}</td>
+          <td class="num">${fmt.format(m.runs)}</td>
+          <td class="num">${fmt.format(Math.round(m.credits))}</td>
+          <td class="num money">${money.format(m.usd)}</td>
+          <td class="num sub">${money3.format(m.runs ? m.usd / m.runs : 0)}</td>
+          <td class="num">${fmt.format(m.projects.size)}</td>
+          <td class="num">${fmt.format(m.models.size)}</td>
+          <td class="num rep-bar">${repBar(share)}</td></tr>`;
+      }).join("");
+      document.getElementById("repMonth").innerHTML = `
+        <thead><tr>${repHead(cols)}</tr></thead>
+        <tbody>${body || `<tr><td colspan="8" class="rep-empty">No recorded runs.</td></tr>`}</tbody>
+        <tfoot><tr>
+          <td>All time</td>
+          <td class="num">${fmt.format(grand.runs)}</td>
+          <td class="num">${fmt.format(Math.round(grand.credits))}</td>
+          <td class="num money">${money.format(grand.usd)}</td>
+          <td class="num">${money3.format(grand.runs ? grand.usd / grand.runs : 0)}</td>
+          <td class="num">${fmt.format(new Set((reportData.rows || []).map(r => r.project)).size)}</td>
+          <td class="num">${fmt.format(new Set((reportData.rows || []).map(r => r.model)).size)}</td>
+          <td class="num">100%</td></tr></tfoot>`;
+    }
+
+    function repRenderModels() {
+      const list = repRollup(repRows(), r => r.model);
+      const total = repSum(list, r => r.usd);
+      list.forEach(e => {
+        e.name = e.key; e.avg = e.runs ? e.usd / e.runs : 0;
+        e.nproj = e.projects.size; e.share = total ? (e.usd / total) * 100 : 0;
+      });
+      repApplySort(list, repSort.model);
+      const cols = [{ label: "Model", sort: "name" }, { label: "Partner Node" },
+        { label: "Tasks", num: true, sort: "runs" }, { label: "Credits", num: true, sort: "credits" },
+        { label: "USD", num: true, sort: "usd" }, { label: "Avg / Task", num: true, sort: "avg" },
+        { label: "Projects", num: true, sort: "nproj" }, { label: "Share", num: true, sort: "share" }];
+      const body = list.map(e => {
+        const ps = [...e.partners];
+        return `<tr>
+          <td>${esc(e.name)}</td>
+          <td class="sub">${esc(ps.length === 1 ? ps[0] : ps.length + " nodes")}</td>
+          <td class="num">${fmt.format(e.runs)}</td>
+          <td class="num">${fmt.format(Math.round(e.credits))}</td>
+          <td class="num money">${money.format(e.usd)}</td>
+          <td class="num sub">${money3.format(e.avg)}</td>
+          <td class="num">${fmt.format(e.nproj)}</td>
+          <td class="num rep-bar">${repBar(e.share)}</td></tr>`;
+      }).join("");
+      document.getElementById("repModel").innerHTML = `
+        <thead><tr>${repHead(cols, "model")}</tr></thead>
+        <tbody>${body || `<tr><td colspan="8" class="rep-empty">No runs in this period.</td></tr>`}</tbody>
+        <tfoot><tr>
+          <td>${fmt.format(list.length)} model${list.length === 1 ? "" : "s"}</td><td></td>
+          <td class="num">${fmt.format(repSum(list, r => r.runs))}</td>
+          <td class="num">${fmt.format(Math.round(repSum(list, r => r.credits)))}</td>
+          <td class="num money">${money.format(total)}</td>
+          <td></td><td></td><td class="num">100%</td></tr></tfoot>`;
+    }
+
+    function repRenderProjects() {
+      const list = repRollup(repRows(), r => r.project);
+      const total = repSum(list, r => r.usd);
+      list.forEach(e => {
+        e.name = e.key; e.avg = e.runs ? e.usd / e.runs : 0;
+        e.nmodels = e.models.size; e.share = total ? (e.usd / total) * 100 : 0;
+      });
+      repApplySort(list, repSort.project);
+      const cols = [{ label: "Project", sort: "name" }, { label: "Tasks", num: true, sort: "runs" },
+        { label: "Models Used", num: true, sort: "nmodels" }, { label: "Credits", num: true, sort: "credits" },
+        { label: "USD", num: true, sort: "usd" }, { label: "Avg / Task", num: true, sort: "avg" },
+        { label: "Share", num: true, sort: "share" }];
+      const body = list.map(e => `<tr>
+          <td>${esc(e.name)}</td>
+          <td class="num">${fmt.format(e.runs)}</td>
+          <td class="num"><span class="rep-chip">${fmt.format(e.nmodels)}</span></td>
+          <td class="num">${fmt.format(Math.round(e.credits))}</td>
+          <td class="num money">${money.format(e.usd)}</td>
+          <td class="num sub">${money3.format(e.avg)}</td>
+          <td class="num rep-bar">${repBar(e.share)}</td></tr>`).join("");
+      document.getElementById("repProject").innerHTML = `
+        <thead><tr>${repHead(cols, "project")}</tr></thead>
+        <tbody>${body || `<tr><td colspan="7" class="rep-empty">No runs in this period.</td></tr>`}</tbody>
+        <tfoot><tr>
+          <td>${fmt.format(list.length)} project${list.length === 1 ? "" : "s"}</td>
+          <td class="num">${fmt.format(repSum(list, r => r.runs))}</td><td></td>
+          <td class="num">${fmt.format(Math.round(repSum(list, r => r.credits)))}</td>
+          <td class="num money">${money.format(total)}</td>
+          <td></td><td class="num">100%</td></tr></tfoot>`;
+    }
+
+    function repRenderGroups() {
+      const q = document.getElementById("repSearch").value.trim().toLowerCase();
+      // Auto-refresh re-renders this list every 30s; remember which projects the
+      // user had expanded so a background poll never collapses their work.
+      const openProjects = new Set(
+        [...document.querySelectorAll("#repGroups details[open]")].map(el => el.dataset.project)
+      );
+      const byProject = new Map();
+      for (const r of repRows()) {
+        if (!byProject.has(r.project)) byProject.set(r.project, []);
+        byProject.get(r.project).push(r);
+      }
+      const entries = [...byProject.entries()].map(([project, rs]) => {
+        // Aggregate on the objects themselves; model and partner names contain
+        // spaces, so a composite string key could not be split back apart.
+        const mm = new Map();
+        for (const r of rs) {
+          const k = r.model + " | " + r.partner;
+          let e = mm.get(k);
+          if (!e) { e = { model: r.model, partner: r.partner, runs: 0, credits: 0, usd: 0 }; mm.set(k, e); }
+          e.runs += r.runs; e.credits += r.credits; e.usd += r.usd;
+        }
+        return {
+          project,
+          runs: repSum(rs, r => r.runs),
+          credits: repSum(rs, r => r.credits),
+          usd: repSum(rs, r => r.usd),
+          models: [...mm.values()].sort((a, b) => b.usd - a.usd || b.runs - a.runs),
+        };
+      }).sort((a, b) => b.usd - a.usd);
+
+      const shown = q
+        ? entries.filter(e => e.project.toLowerCase().includes(q) || e.models.some(m => m.model.toLowerCase().includes(q)))
+        : entries;
+      document.getElementById("repGroupCount").textContent =
+        `${fmt.format(shown.length)} of ${fmt.format(entries.length)} project${entries.length === 1 ? "" : "s"}`;
+
+      if (!shown.length) {
+        document.getElementById("repGroups").innerHTML =
+          `<div class="rep-empty">${entries.length ? "No projects match this filter." : "No runs in this period."}</div>`;
+        return;
+      }
+      document.getElementById("repGroups").innerHTML = shown.map(e => `
+        <details class="rep-grp" data-project="${esc(e.project)}"${openProjects.has(e.project) ? " open" : ""}>
+          <summary>
+            <span class="tw">&#9654;</span>
+            <span class="pn">${esc(e.project)}</span>
+            <span class="mt"><span class="rep-chip">${fmt.format(e.models.length)} model${e.models.length === 1 ? "" : "s"}</span></span>
+            <span class="mt hide-s">${fmt.format(e.runs)} task${e.runs === 1 ? "" : "s"}</span>
+            <span class="mt hide-s">${fmt.format(Math.round(e.credits))} cr</span>
+            <span class="mt money">${money.format(e.usd)}</span>
+          </summary>
+          <div class="inner"><div class="rep-scroll"><table class="rep-table">
+            <thead><tr><th>Model</th><th>Partner Node</th><th class="num">Runs</th>
+              <th class="num">Credits</th><th class="num">USD</th><th class="num">Avg / Run</th>
+              <th class="num">Share of Project</th></tr></thead>
+            <tbody>${e.models.map(m => {
+              const share = e.usd ? (m.usd / e.usd) * 100 : 0;
+              return `<tr>
+                <td>${esc(m.model)}</td>
+                <td class="sub">${esc(m.partner)}</td>
+                <td class="num">${fmt.format(m.runs)}</td>
+                <td class="num">${fmt.format(Math.round(m.credits))}</td>
+                <td class="num money">${money.format(m.usd)}</td>
+                <td class="num sub">${money3.format(m.runs ? m.usd / m.runs : 0)}</td>
+                <td class="num rep-bar">${repBar(share)}</td></tr>`;
+            }).join("")}</tbody>
+          </table></div></div>
+        </details>`).join("");
+    }
+
+    function repRenderKpis() {
+      const rows = repRows();
+      const runs = repSum(rows, r => r.runs);
+      const credits = repSum(rows, r => r.credits);
+      const dollars = repSum(rows, r => r.usd);
+      document.getElementById("repKpis").innerHTML = `
+        <div class="rep-kpi vol"><span>Tasks</span><strong>${fmt.format(runs)}</strong><small>${esc(repLabel())}</small></div>
+        <div class="rep-kpi money"><span>USD Spent</span><strong>${money.format(dollars)}</strong><small>${fmt.format(Math.round(credits))} credits</small></div>
+        <div class="rep-kpi"><span>Avg / Task</span><strong>${money3.format(runs ? dollars / runs : 0)}</strong><small>${fmt.format(runs ? credits / runs : 0)} credits</small></div>
+        <div class="rep-kpi"><span>Projects</span><strong>${fmt.format(new Set(rows.map(r => r.project)).size)}</strong><small>with recorded spend</small></div>
+        <div class="rep-kpi"><span>Models</span><strong>${fmt.format(new Set(rows.map(r => r.model)).size)}</strong><small>distinct models run</small></div>`;
+      document.getElementById("repModelScope").textContent = repLabel();
+      document.getElementById("repProjectScope").textContent = repLabel();
+    }
+
+    function repRenderRail() {
+      const counts = new Map();
+      for (const r of (reportData.rows || [])) counts.set(r.month, (counts.get(r.month) || 0) + r.runs);
+      const items = [{ value: "ALL", label: "All Time", n: repSum(reportData.rows || [], r => r.runs) }]
+        .concat((reportData.months || []).map(m => ({ value: m.value, label: m.label, n: counts.get(m.value) || 0 })));
+      document.getElementById("repRail").innerHTML = items.map(i =>
+        `<button type="button" data-repscope="${esc(i.value)}" aria-pressed="${i.value === repScope}">${esc(i.label)}<span class="n">${fmt.format(i.n)}</span></button>`
+      ).join("");
+    }
+
+    function repRenderMeth() {
+      const counted = repSum(reportData.rows || [], r => r.runs);
+      document.getElementById("repMeth").innerHTML = [
+        "One task = one recorded partner/API node call. A workflow that calls three API nodes counts as three tasks.",
+        `Failed runs are excluded, matching the dashboard's default view. Of ${fmt.format(reportData.raw_rows || 0)} rows recorded, ${fmt.format(counted)} are counted.`,
+        "Months use each run's stored local calendar date, the same basis as the Date Range filter.",
+        `USD is estimated at ${fmt.format(reportData.credits_per_usd || 0)} credits per USD; treat it as an estimate, not an invoice.`,
+        "Runs with no model or project recorded are labelled rather than dropped, so totals always reconcile.",
+      ].map(t => `<li>${t}</li>`).join("");
+    }
+
+    function renderReport() {
+      if (!reportData) return;
+      repRenderRail(); repRenderKpis(); repRenderMonths();
+      repRenderModels(); repRenderProjects(); repRenderGroups(); repRenderMeth();
+    }
+
+    function repExpand(open) {
+      document.querySelectorAll("#repGroups details").forEach(d => { d.open = open; });
+    }
+
+    document.getElementById("repRail").addEventListener("click", event => {
+      const button = event.target.closest("button[data-repscope]");
+      if (!button) return;
+      repScope = button.dataset.repscope;
+      renderReport();
+    });
+    document.getElementById("repSearch").addEventListener("input", () => {
+      if (reportData) repRenderGroups();
+    });
+    document.getElementById("reportPanel").addEventListener("click", event => {
+      const th = event.target.closest("th[data-repsort]");
+      if (!th) return;
+      const table = th.dataset.reptable;
+      const key = th.dataset.repsort;
+      const st = repSort[table];
+      if (st.key === key) st.dir *= -1;
+      else { st.key = key; st.dir = key === "name" ? 1 : -1; }
+      if (table === "model") repRenderModels(); else repRenderProjects();
+    });
+
+    // Only the dashboard's canvas charts need a re-measure on resize; the
+    // report is pure DOM and would just refetch for nothing.
+    window.addEventListener("resize", () => {
+      if (!document.getElementById("reportPanel").hidden) return;
+      loadData();
+    });
     loadData();
   </script>
 </body>
@@ -2829,6 +3545,10 @@ def register_dashboard_routes() -> None:
     async def credit_tracker_summary(request):
         payload = _summary_payload(dict(request.query))
         return web.json_response(payload)
+
+    @routes.get("/credit-tracker/api/breakdown")
+    async def credit_tracker_breakdown(request):
+        return web.json_response(_breakdown_payload(dict(request.query)))
 
     @routes.get("/credit-tracker/api/usage-rows")
     async def credit_tracker_usage_rows(request):
