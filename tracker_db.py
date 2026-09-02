@@ -8,6 +8,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+try:  # Loaded as a ComfyUI custom node package.
+    from . import pricing_rules
+except ImportError:  # Imported directly, e.g. by the tests or a CLI recalculation.
+    import pricing_rules  # type: ignore[no-redef]
+
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DB_PATH = PACKAGE_DIR / "usage_log.db"
@@ -27,23 +32,44 @@ LOGGER.setLevel(logging.INFO)
 LOGGER.propagate = False
 
 
+# Used only when pricing_table.json cannot be read. It used to carry the very bug
+# this file now guards against -- one 14.7 "Nano Banana" entry covering Flash, Pro
+# and the legacy 2.5 node alike, and Seedance billed per_second against execution
+# wall-clock -- so an unreadable JSON file silently restored both. Keep these in
+# step with pricing_table.json, and keep the three Gemini nodes apart.
 DEFAULT_PRICING_TABLE: dict[str, dict[str, Any]] = {
     "Nano Banana": {
         "pricing_mode": "fixed_per_run",
-        "credits": 14.7,
+        "prices": [
+            {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "credits": 19.94},
+            {"effective_from": "2026-08-08", "credits": 25.05},
+        ],
         "auto_detect_class_types": [
-            "GeminiImageNode",
-            "GeminiImage2Node",
             "GeminiNanoBanana2",
+            "GeminiNanoBanana2V2",
         ],
     },
+    "Nano Banana Pro": {
+        "pricing_mode": "fixed_per_run",
+        "prices": [
+            {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "credits": 29.43},
+            {"effective_from": "2026-08-08", "credits": 35.81},
+        ],
+        "auto_detect_class_types": ["GeminiImage2Node"],
+    },
+    "Gemini Image (2.5 Flash)": {
+        "pricing_mode": "fixed_per_run",
+        "credits": 8.27,
+        "auto_detect_class_types": ["GeminiImageNode"],
+    },
     "Seedance 2.0": {
-        "pricing_mode": "per_second",
-        "credits_per_second": 20,
+        "pricing_mode": "fixed_per_run",
+        "credits": 671.73,
         "auto_detect_class_types": [
             "ByteDance2TextToVideoNode",
             "ByteDance2FirstLastFrameNode",
             "ByteDance2ReferenceNode",
+            "ByteDance2ReferenceNodeV2",
         ],
     },
     "Image API Example": {
@@ -181,6 +207,13 @@ class UsageRecord:
     input_summary: str = ""
     source: str = "manual"
     dedupe_key: str = ""
+    #: See pricing_rules: priced | known_zero | unknown.
+    pricing_status: str = pricing_rules.PRICING_UNKNOWN
+    #: See pricing_rules: confirmed_billed | confirmed_unbilled | unconfirmed.
+    billing_state: str = pricing_rules.BILLING_CONFIRMED
+    pricing_rule: str = ""
+    unconfirmed_credits: float = 0.0
+    official_event_id: str = ""
 
 
 def _clean_text(value: Any, default: str = "") -> str:
@@ -271,6 +304,25 @@ def _migrate_database(connection: sqlite3.Connection) -> None:
         "input_summary": "ALTER TABLE credit_usage ADD COLUMN input_summary TEXT",
         "source": "ALTER TABLE credit_usage ADD COLUMN source TEXT",
         "dedupe_key": "ALTER TABLE credit_usage ADD COLUMN dedupe_key TEXT",
+        # Cost and confidence, kept apart. estimated_credits alone could not tell
+        # "free" from "no rule matched" from "it failed so we booked nothing", and
+        # all three read as zero in every total.
+        "pricing_status": "ALTER TABLE credit_usage ADD COLUMN pricing_status TEXT",
+        "billing_state": "ALTER TABLE credit_usage ADD COLUMN billing_state TEXT",
+        #: Which rule and effective-dated slice produced the figure, e.g.
+        #: "Nano Banana Pro@2026-08-08". Makes a wrong number traceable to the line
+        #: that caused it instead of to the whole table.
+        "pricing_rule": "ALTER TABLE credit_usage ADD COLUMN pricing_rule TEXT",
+        #: What a failed run WOULD have cost. Held off the confirmed total until an
+        #: official billing event settles it either way, so a workflow that died
+        #: after the provider call is visible rather than silently zero.
+        "unconfirmed_credits": "ALTER TABLE credit_usage ADD COLUMN unconfirmed_credits REAL",
+        #: Set by reconcile_official when a row is matched to real provider billing.
+        "official_event_id": "ALTER TABLE credit_usage ADD COLUMN official_event_id TEXT",
+        #: Audit trail for recalculation: what the row said before it was re-priced,
+        #: and when. Nothing a recalculation touches is ever unrecoverable.
+        "original_credits": "ALTER TABLE credit_usage ADD COLUMN original_credits REAL",
+        "repriced_at": "ALTER TABLE credit_usage ADD COLUMN repriced_at TEXT",
     }
     for column, sql in migrations.items():
         if column not in existing_columns:
@@ -456,14 +508,50 @@ def balance_snapshot_summary(db_path: Path = DB_PATH) -> dict[str, Any]:
 def _find_pricing_entry(
     partner_node_name: str,
     pricing_table: dict[str, dict[str, Any]],
+    class_type: str = "",
 ) -> tuple[str, dict[str, Any] | None]:
-    if partner_node_name in pricing_table:
-        return partner_node_name, pricing_table[partner_node_name]
+    """Find the entry for a node, by display name or by class type.
 
-    normalized = partner_node_name.casefold()
-    for name, settings in pricing_table.items():
-        if name.casefold() == normalized:
-            return name, settings
+    Rows store `partner_node_name` as the catalog *display* name ("Kling Omni Pro
+    Edit Video"), while the pricing table keys its aliases on *class* types
+    ("KlingOmniProEditVideoNode"). Matching only on the entry name meant a node
+    listed right there in `auto_detect_class_types` still resolved to "not found",
+    which is how ten August Kling rows reported unknown against an entry that
+    covers them.
+    """
+    # Class type first, deliberately. `partner_node_name` is a label this tracker
+    # wrote at the time, from whatever table was then loaded -- so 1120 August
+    # GeminiImage2Node rows carry the name "Nano Banana", stamped there by the very
+    # entry that mispriced them. Trusting that label on re-pricing hands them back
+    # to the Flash rate and reproduces the original bug exactly. The class type is
+    # what the graph actually ran and cannot drift.
+    candidates = [name for name in (class_type, partner_node_name) if name]
+
+    # Each candidate is tried exhaustively -- exact key, then case-insensitive key,
+    # then class-type alias -- before moving to the next. Sweeping all candidates
+    # through each strategy in turn would let the partner name's *exact* match beat
+    # the class type's *alias* match, which puts GeminiImage2Node back on the "Nano
+    # Banana" entry it is stored under and reproduces the bug this ordering exists
+    # to prevent.
+    for candidate in candidates:
+        if candidate in pricing_table:
+            return candidate, pricing_table[candidate]
+
+        normalized = candidate.casefold()
+        for name, settings in pricing_table.items():
+            if name.casefold() == normalized:
+                return name, settings
+
+        squashed = normalized.replace(" ", "")
+        for name, settings in pricing_table.items():
+            if not isinstance(settings, dict):
+                continue
+            for key in ("auto_detect_class_types", "class_types", "aliases"):
+                value = settings.get(key, [])
+                aliases = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+                for alias in aliases:
+                    if str(alias).casefold().replace(" ", "") == squashed:
+                        return name, settings
 
     return partner_node_name, None
 
@@ -473,36 +561,51 @@ def calculate_credits(
     quantity: int,
     duration_seconds: float,
     pricing_table: dict[str, dict[str, Any]] | None = None,
+    as_of: Any = None,
 ) -> tuple[str, float]:
+    """Price a run, at the rate in force when it ran.
+
+    Kept returning (pricing_mode, credits) so every existing caller is unaffected;
+    `calculate_price` beside it returns the same answer plus the pricing status and
+    the rule that produced it, which is what new callers should use. `as_of` is the
+    execution timestamp -- omitting it prices at today's rate, which is only correct
+    for a run happening now.
+    """
+    resolved = calculate_price(
+        partner_node_name,
+        quantity,
+        duration_seconds,
+        pricing_table=pricing_table,
+        as_of=as_of,
+    )
+    return resolved.pricing_mode, resolved.credits
+
+
+def calculate_price(
+    partner_node_name: str,
+    quantity: int,
+    duration_seconds: float,
+    pricing_table: dict[str, dict[str, Any]] | None = None,
+    as_of: Any = None,
+    class_type: str = "",
+) -> pricing_rules.ResolvedPrice:
+    """Full pricing answer: what it cost, and how much of that we actually know."""
     pricing_table = pricing_table or load_pricing_table()
-    matched_name, entry = _find_pricing_entry(partner_node_name, pricing_table)
+    matched_name, entry = _find_pricing_entry(partner_node_name, pricing_table, class_type)
 
     if entry is None:
         LOGGER.warning("Partner node %r was not found in pricing_table.json.", partner_node_name)
-        return "unknown", 0.0
-
-    pricing_mode = _clean_text(entry.get("pricing_mode"), "unknown")
-    quantity = max(0, quantity)
-    duration_seconds = max(0.0, duration_seconds)
-
-    if pricing_mode == "fixed_per_run":
-        credits = _safe_float(entry.get("credits"), 0.0) * quantity
-    elif pricing_mode == "per_second":
-        credits = _safe_float(entry.get("credits_per_second"), 0.0) * duration_seconds * quantity
-    elif pricing_mode == "per_output":
-        credits = _safe_float(entry.get("credits_per_output"), 0.0) * quantity
-    elif pricing_mode == "manual":
-        credits = 0.0
-    else:
-        LOGGER.warning(
-            "Partner node %r has unsupported pricing_mode %r.",
-            matched_name,
-            pricing_mode,
+        return pricing_rules.ResolvedPrice(
+            0.0, "unknown", pricing_rules.PRICING_UNKNOWN, rule=partner_node_name
         )
-        pricing_mode = "unknown"
-        credits = 0.0
 
-    return pricing_mode, round(float(credits), 4)
+    return pricing_rules.resolve_entry_price(
+        entry,
+        name=matched_name,
+        quantity=quantity,
+        duration_seconds=duration_seconds,
+        when=as_of,
+    )
 
 
 def build_usage_record(
@@ -532,15 +635,21 @@ def build_usage_record(
     safe_quantity = max(0, _safe_int(quantity, 1))
     safe_duration_seconds = max(0.0, _safe_float(duration_seconds, 0.0))
 
-    pricing_mode, estimated_credits = calculate_credits(
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    resolved = calculate_price(
         clean_partner_node_name,
         safe_quantity,
         safe_duration_seconds,
+        as_of=timestamp,
     )
+    pricing_mode = resolved.pricing_mode
+    estimated_credits = resolved.credits
     estimated_usd = round(estimated_credits / CREDITS_PER_USD, 4) if CREDITS_PER_USD else 0.0
 
     return UsageRecord(
-        timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
+        timestamp=timestamp,
+        pricing_status=resolved.pricing_status,
+        pricing_rule=resolved.rule,
         project_name=clean_project_name,
         user_name=clean_user_name,
         workflow_name=clean_workflow_name,
@@ -590,9 +699,14 @@ def insert_usage_record(record: UsageRecord, db_path: Path = DB_PATH, sync_peers
                     model_name,
                     input_summary,
                     source,
-                    dedupe_key
+                    dedupe_key,
+                    pricing_status,
+                    billing_state,
+                    pricing_rule,
+                    unconfirmed_credits,
+                    official_event_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.timestamp,
@@ -615,6 +729,11 @@ def insert_usage_record(record: UsageRecord, db_path: Path = DB_PATH, sync_peers
                     record.input_summary,
                     record.source,
                     record.dedupe_key,
+                    record.pricing_status,
+                    record.billing_state,
+                    record.pricing_rule,
+                    record.unconfirmed_credits,
+                    record.official_event_id,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -702,11 +821,31 @@ def log_credit_usage_with_estimate(
     input_summary: str = "",
     source: str = "runtime_price",
     dedupe_key: str = "",
+    pricing_status: str | None = None,
+    billing_state: str = pricing_rules.BILLING_CONFIRMED,
+    pricing_rule: str = "",
+    unconfirmed_credits: float = 0.0,
 ) -> UsageRecord:
-    """Persist one usage row with a caller-provided credit estimate."""
+    """Persist one usage row with a caller-provided credit estimate.
+
+    `pricing_status` defaults to whatever the figure implies -- a positive credit
+    amount is priced, a zero is unknown -- so callers that predate the status
+    columns keep working and still stop reporting unpriced runs as free. Pass it
+    explicitly for the cases the amount cannot express: a genuinely free node
+    (known_zero), or a failed run whose provisional cost is parked in
+    `unconfirmed_credits` while `estimated_credits` stays out of confirmed totals.
+    """
     safe_credits = max(0.0, _safe_float(estimated_credits, 0.0))
+    if pricing_status is None:
+        pricing_status = (
+            pricing_rules.PRICING_PRICED if safe_credits > 0 else pricing_rules.PRICING_UNKNOWN
+        )
     record = UsageRecord(
         timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
+        pricing_status=_clean_text(pricing_status, pricing_rules.PRICING_UNKNOWN),
+        billing_state=_clean_text(billing_state, pricing_rules.BILLING_CONFIRMED),
+        pricing_rule=_clean_text(pricing_rule, ""),
+        unconfirmed_credits=round(max(0.0, _safe_float(unconfirmed_credits, 0.0)), 4),
         project_name=_clean_text(project_name, "General"),
         user_name=_clean_text(user_name, "Unknown"),
         workflow_name=_clean_text(workflow_name, "Untitled Workflow"),
@@ -765,7 +904,8 @@ def pricing_coverage(window_hours: int = 24, db_path: Path = DB_PATH) -> dict[st
         with sqlite3.connect(db_path, timeout=30) as connection:
             row = connection.execute(
                 """
-                SELECT COUNT(*), SUM(CASE WHEN estimated_credits > 0 THEN 1 ELSE 0 END)
+                SELECT COUNT(*), SUM(CASE WHEN COALESCE(NULLIF(pricing_status,''), CASE WHEN estimated_credits > 0 THEN 'priced' ELSE 'unknown' END)
+                           IN ('priced','known_zero') THEN 1 ELSE 0 END)
                 FROM credit_usage
                 WHERE timestamp >= ?
                   AND pricing_mode != 'execution_error_unconfirmed'
@@ -791,7 +931,8 @@ def pricing_coverage(window_hours: int = 24, db_path: Path = DB_PATH) -> dict[st
         with sqlite3.connect(db_path, timeout=30) as connection:
             for class_type, rows_n, priced_n in connection.execute(
                 """
-                SELECT node_class_type, COUNT(*), SUM(CASE WHEN estimated_credits > 0 THEN 1 ELSE 0 END)
+                SELECT node_class_type, COUNT(*), SUM(CASE WHEN COALESCE(NULLIF(pricing_status,''), CASE WHEN estimated_credits > 0 THEN 'priced' ELSE 'unknown' END)
+                           IN ('priced','known_zero') THEN 1 ELSE 0 END)
                 FROM credit_usage
                 WHERE timestamp >= ?
                   AND pricing_mode != 'execution_error_unconfirmed'

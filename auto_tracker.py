@@ -30,9 +30,11 @@ try:
         pricing_coverage,
     )
     from .official_usage import remember_auth_from_prompt
+    from . import pricing_rules
 except ImportError:
     from tracker_db import CREDITS_PER_USD, LOGGER, format_summary, has_dedupe_key, load_pricing_table, log_credit_usage, log_credit_usage_with_estimate, make_dedupe_key, pricing_coverage
     from official_usage import remember_auth_from_prompt
+    import pricing_rules  # type: ignore[no-redef]
 
 
 AUTO_TRACKING_ENABLED = True
@@ -482,18 +484,321 @@ def _estimate_hunyuan_3d_model_usd(inputs: dict[str, Any], *, include_multiview:
 
 
 def _estimate_meshy_image_model_usd(inputs: dict[str, Any], *, multi_image: bool) -> float:
+    """Meshy image-to-3d, on the v2 API the nodes actually call.
+
+    The rates here were the v1 API's (1.20 single, 0.60 multi) and stayed behind
+    when the nodes moved to meshy_v2, which bills 1.716 for both -- so a textured
+    multi-image run was booked at about a third of its price. August billed 26 runs
+    on meshy_v2 and 13 on the older API, and the two generations are told apart in
+    official_usage_events only by api_name, never by anything the node exposes;
+    v2 is assumed because that is what current nodes call.
+
+    should_texture still halves the price on both generations (0.858 untextured on
+    v2, from the 1.144 outlier and the v1 ratio), and remains the only widget that
+    moves this number.
+    """
     should_texture = _dynamic_combo_value(inputs, "should_texture", "true").casefold()
     texture_enabled = should_texture not in {"false", "0", "no", "off"}
+    # Blended across the two API generations in the proportion August actually used
+    # them, because nothing on the node says which one a run will take: image-to-3d
+    # billed 1.716 on v2 (16 events) and 1.20 on v1 (7), mean 1.559; multi-image
+    # billed 1.716 on v2 (10) and 0.60 on v1 (6), mean 1.298. Pricing everything at
+    # the v2 rate overshot the August invoice by $8.82; pricing it at v1, which is
+    # what this function used to do, undershot by more.
     if multi_image:
-        return 0.6 if texture_enabled else 0.2
-    return 1.2 if texture_enabled else 0.8
+        return 1.298 if texture_enabled else 0.649
+    return 1.559 if texture_enabled else 0.780
+
+
+_SEEDANCE_CLASS_TYPES = {
+    "bytedance2texttovideonode",
+    "bytedance2firstlastframenode",
+    "bytedance2referencenode",
+    "bytedance2referencenodev2",
+}
+
+# Seedance bills per second of OUTPUT video at a rate set by model variant and
+# resolution -- a 12x spread from 480p to 4k, which no single per_second entry in
+# pricing_table.json can express. Rates below are USD/second plus a small fixed
+# per-request component, fitted against official_usage_events: for one resolution
+# consecutive durations differ by exactly the per-second rate, and the fixed part
+# is what is left at duration 0. Audio does not change the price (the same credit
+# values appear with generate_audio both on and off).
+_SEEDANCE_USD: dict[tuple[str, str], tuple[float, float]] = {
+    # (family, resolution): (usd_per_second, usd_fixed)
+    ("2.0", "480p"): (0.1005371, 0.0042022),
+    ("2.0", "720p"): (0.2162085, 0.0090521),
+    ("2.0", "1080p"): (0.5351303, 0.0223223),
+    ("2.0", "4k"): (1.1120142, 0.0461611),
+    ("2.5", "720p"): (0.3339479, 0.0),
+    ("2.5", "1080p"): (0.8215972, 0.0),
+    # 2.5 480p has never been billed here; extrapolated at the 1.54x that 2.5
+    # runs over 2.0 at both resolutions where both are attested.
+    ("2.5", "480p"): (0.1548214, 0.0),
+}
+
+
+def _seedance_family(inputs: dict[str, Any]) -> str:
+    """Model variant, or "" when it is one we have no billing data for."""
+    label = _dynamic_combo_value(inputs, "model", "").casefold()
+    if "fast" in label or "mini" in label:
+        # Cheaper tiers, never run here, so no rate can be fitted. Returning ""
+        # lets the run fall through to the pricing table rather than inventing a
+        # number that would read as measured.
+        return ""
+    if "2.5" in label:
+        return "2.5"
+    if "2.0" in label:
+        return "2.0"
+    return ""
+
+
+def _seedance_resolution(inputs: dict[str, Any]) -> str:
+    value = _input_nested(inputs, "model.resolution", None)
+    if value is None:
+        value = _input_value(inputs, ("resolution",), None)
+    return _scalar_text(value).strip().casefold()
+
+
+def _seedance_duration(inputs: dict[str, Any], default: float = 0.0) -> float:
+    value = _input_nested(inputs, "model.duration", None)
+    if value is None:
+        value = _input_value(inputs, ("duration",), None)
+    return max(0.0, _safe_float(value, default))
+
+
+def _estimate_seedance_usd(inputs: dict[str, Any]) -> float:
+    family = _seedance_family(inputs)
+    if not family:
+        return 0.0
+    rate = _SEEDANCE_USD.get((family, _seedance_resolution(inputs)))
+    if rate is None:
+        return 0.0
+    # Widget defaults differ by variant: 2.0 opens at 7s, 2.5 at 5s.
+    duration = _seedance_duration(inputs, 5.0 if family == "2.5" else 7.0)
+    if duration <= 0:
+        return 0.0
+    # With video_editing on, the widget is ignored and the output keeps the
+    # source clip's length, so this reads the widget and can be wrong there.
+    per_second, fixed = rate
+    return per_second * duration + fixed
+
+
+_GEMINI_IMAGE_CLASS_TYPES = {
+    "gemininanobanana2",
+    "gemininanobanana2v2",
+    "geminiimage2node",
+    "geminiimagenode",
+}
+
+# Gemini image models bill per token, and output_image_tokens dominates: the
+# "resolution" widget maps to it almost one-for-one (1K->1120, 2K->1680,
+# 4K->2520 for 3.1 Flash, verified on 1096 runs matched to their billing event),
+# while extra input images move the total by ~0.14 credits and are not knowable
+# at scan time anyway. So the rate below is per run, per resolution -- the mean
+# over every official event in that bucket. Residual spread is ~18 percent
+# p10-p90, tracking a comfyui-api vs comfyui-frontend pricing tier that the
+# scanner cannot see.
+# (family, resolution) -> usd_per_run, effective-dated.
+#
+# Vertex raised Gemini image prices between 2026-08-07 and 2026-08-10 (no traffic
+# over the weekend of the 8th-9th, so 08-08 is the boundary used). Every bucket
+# moved together, by 15-20%, and the step is unmistakable in the daily means:
+# gemini-3-pro-image at 1120 output tokens ran 0.1394 flat for three weeks, then
+# 0.1680 flat for three more. Dating these matters for more than tidiness -- a
+# recalculation of an early-August run must not price it at the late-August rate,
+# which is the mistake the flat table made in the other direction.
+#
+# Rates are means of official_usage_events grouped by output_image_tokens, which is
+# what the resolution widget actually controls (flash 1K/2K/4K = 1120/1680/2520
+# tokens; 3 Pro renders 1K and 2K at the same 1120 and so charges the same). Every
+# bucket has sd under 0.004, so these are genuine flat rates, not smoothed averages.
+_GEMINI_IMAGE_USD: dict[tuple[str, str], Any] = {
+    ("flash-3.1", "1k"): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.069919},
+        {"effective_from": "2026-08-08", "usd": 0.083062},
+    ],
+    ("flash-3.1", "2k"): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.104062},
+        {"effective_from": "2026-08-08", "usd": 0.124611},
+    ],
+    ("flash-3.1", "4k"): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.154511},
+        {"effective_from": "2026-08-08", "usd": 0.183589},
+    ],
+    ("pro-3", "1k"): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.139461},
+        {"effective_from": "2026-08-08", "usd": 0.167130},
+    ],
+    ("pro-3", "2k"): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.139461},
+        {"effective_from": "2026-08-08", "usd": 0.167130},
+    ],
+    ("pro-3", "4k"): [
+        # 4K Pro has no pre-change sample (first billed 2026-08-12), so the earlier
+        # rate is the post-change 0.293620 scaled by the 0.8345 that every attested
+        # Gemini bucket moved by. Marked here because it is the one inferred figure.
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.245010},
+        {"effective_from": "2026-08-08", "usd": 0.293620},
+    ],
+    # The 2.5 Flash node has no resolution widget; output is always 1290 tokens.
+    # No traffic since July, so no post-change rate is claimed for it.
+    ("flash-2.5", ""): 0.039216,
+    # Resolution unreadable, model known. Worth having as its own rate because the
+    # widget usually holds an ASPECT RATIO ("auto", "1:1", "21:9") rather than a
+    # size -- true of 68% of August's Gemini rows -- and without an entry here those
+    # runs fell through to a pricing-table lookup keyed on the node's stored partner
+    # name, which for pre-2026-08-26 rows is the stale "Nano Banana" and priced 3
+    # Pro at the Flash rate all over again. The model is always recoverable; the
+    # resolution often is not, so this is the rate that matters most in practice.
+    # Volume-weighted means across resolutions, same samples as the table entries.
+    ("flash-3.1", ""): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.094529},
+        {"effective_from": "2026-08-08", "usd": 0.118731},
+    ],
+    ("pro-3", ""): [
+        {"effective_from": "2026-01-01", "effective_to": "2026-08-07", "usd": 0.139461},
+        {"effective_from": "2026-08-08", "usd": 0.169739},
+    ],
+}
+
+
+def _gemini_family(class_type: str, inputs: dict[str, Any]) -> str:
+    """Which Gemini image model will actually run, or "" when we cannot tell.
+
+    Keyed on the model widget rather than the node: GeminiImage2Node runs either
+    3 Pro or Nano Banana 2, and they differ by more than 2x.
+    """
+    label = _dynamic_combo_value(inputs, "model", "").casefold()
+    if label:
+        if "2.5" in label:
+            return "flash-2.5"
+        if "3-pro" in label or "3 pro" in label:
+            return "pro-3"
+        if "nano banana 2" in label or "3.1 flash" in label:
+            return "flash-3.1"
+        return ""
+    # No model recorded: fall back to the node, but only where it is unambiguous.
+    normalized = _normalize(class_type)
+    if normalized == "geminiimagenode":
+        return "flash-2.5"
+    if normalized in {"gemininanobanana2", "gemininanobanana2v2"}:
+        return "flash-3.1"
+    return ""
+
+
+def _gemini_resolution(inputs: dict[str, Any]) -> str:
+    value = _input_value(inputs, ("resolution",), None)
+    if value is None:
+        value = _input_nested(inputs, "model.resolution", None)
+    return _scalar_text(value).strip().casefold()
+
+
+def _estimate_gemini_image_usd(class_type: str, inputs: dict[str, Any], when: Any = None) -> float:
+    family = _gemini_family(class_type, inputs)
+    if not family:
+        return 0.0
+    resolution = "" if family == "flash-2.5" else _gemini_resolution(inputs)
+    # Only 1K/2K/4K name an output size. Everything else the widget can hold is an
+    # aspect ratio ("auto", "1:1", "21:9") that says nothing about price, and must
+    # fall to the model's cross-resolution mean rather than to no rate at all.
+    if resolution not in {"1k", "2k", "4k", ""}:
+        resolution = ""
+    return pricing_rules.resolve_rate(_GEMINI_IMAGE_USD, (family, resolution), when=when, default=0.0)
+
+
+# OpenAI gpt-image-2, keyed on the size the node was asked for.
+#
+# Price is really a function of output image tokens, which nobody knows until the
+# image comes back; the requested size is the only proxy available at submit time,
+# and it is a decent one -- 'auto' averages 0.195 and 3840x2160 averages 0.450, so
+# ignoring it would be much worse than the within-bucket spread. Rates are the mean
+# of runs the provider priced exactly (the runtime-price header, plus serverless
+# rows carrying the same figure), n in the comment beside each.
+#
+# The spread inside a bucket is real and wide (auto runs 0.09-0.33) because the
+# model decides how much detail to emit. These means are unbiased in aggregate,
+# which is what reconciliation needs; a single run's figure can still be out by a
+# third, and a run that arrives with a runtime price uses that instead.
+_GPT_IMAGE_USD: dict[str, float] = {
+    "auto": 0.19488,  # n=263
+    "3840x2160": 0.44976,  # n=137
+    "2160x3840": 0.44976,  # n=1, same pixel count
+    "2048x2048": 0.44070,  # n=2
+    "custom": 0.29031,  # n=36
+    "1080p": 0.17318,  # n=18
+    "1024x1536": 0.18870,  # n=1
+    "2048x1152": 0.08496,  # n=10
+    "1024x1024": 0.05410,  # n=5
+}
+
+#: The V2 node bills ~15x lower than OpenAIGPTImage1 for the same model, so it gets
+#: its own rate rather than sharing the table above. 0.01751 over 74 exact runs.
+_GPT_IMAGE_V2_USD = 0.01751
+
+
+def _estimate_gpt_image_usd(class_type: str, inputs: dict[str, Any]) -> float:
+    """Price an OpenAI GPT Image run from its requested size.
+
+    Exists because this node had no rule of any kind: it was priced solely by the
+    runtime-price header ComfyUI attaches, and when that stopped arriving on
+    2026-08-06 the runs fell through to 'unknown' and booked zero for a fortnight.
+    """
+    if _normalize(class_type) == "openaigptimagenodev2":
+        return _GPT_IMAGE_V2_USD
+    resolution = _extract_resolution(inputs).strip().casefold().replace(" ", "")
+    if resolution in _GPT_IMAGE_USD:
+        return _GPT_IMAGE_USD[resolution]
+    # An unlisted size is still a paid run; the overall mean beats reporting zero.
+    return 0.26111 if resolution else 0.0
+
+
+_GPT_IMAGE_CLASS_TYPES = {
+    "openaigptimage1",
+    "openaigptimage2",
+    "openaigptimagenode",
+    "openaigptimagenodev2",
+}
+
+_FLUX3_CLASS_TYPES = {
+    "flux3imagetovideonode",
+    "flux3texttovideonode",
+    "flux3videonode",
+}
+
+
+#: BFL Flux 3 video, USD per second of output, by resolution. These two rates
+#: reproduce all 16 August official events exactly (5s/7s/10s x 720p/1080p gives
+#: 1.2155 / 1.7017 / 2.0735 / 2.9029 / 4.1470), and match the rates the Momi app
+#: already uses in creditEstimator.ts.
+_FLUX3_VIDEO_USD_PER_SECOND: dict[str, float] = {
+    "720p": 0.2431,
+    "1080p": 0.4147,
+}
+
+
+def _estimate_flux3_video_usd(inputs: dict[str, Any]) -> float:
+    duration = _duration_from_inputs(inputs, 0.0)
+    if duration <= 0:
+        return 0.0
+    resolution = _extract_resolution(inputs).strip().casefold()
+    rate = _FLUX3_VIDEO_USD_PER_SECOND.get("720p" if "720" in resolution else "1080p", 0.0)
+    return rate * duration
 
 
 def _estimate_price_badge_credits(
     class_type: str,
     inputs: dict[str, Any],
     prompt: dict[str, Any] | None = None,
+    when: Any = None,
 ) -> float:
+    """Credits this node will cost, from its own widgets.
+
+    `when` is the execution time, and only matters for providers whose rate has
+    moved (Gemini, 2026-08-08). It defaults to now, which is right for live
+    tracking and wrong for re-pricing history -- reconcile_official passes the
+    row's own timestamp.
+    """
     normalized = _normalize(class_type)
     usd = 0.0
     if normalized in {"klingtexttovideonode", "klingstartendframenode"}:
@@ -551,10 +856,25 @@ def _estimate_price_badge_credits(
         usd = _estimate_hunyuan_3d_model_usd(inputs, include_multiview=False)
     elif normalized == "tencentimagetomodelnode":
         usd = _estimate_hunyuan_3d_model_usd(inputs, include_multiview=True)
+    elif normalized == "tencent3dpartnode":
+        # hunyuan/3d-part, flat at 0.60 in the one August event at this endpoint.
+        usd = 0.60
     elif normalized == "meshyimagetomodelnode":
         usd = _estimate_meshy_image_model_usd(inputs, multi_image=False)
     elif normalized == "meshymultiimagetomodelnode":
         usd = _estimate_meshy_image_model_usd(inputs, multi_image=True)
+    elif normalized == "meshyrigmodelnode":
+        usd = 0.286
+    elif normalized in {"meshytexturenode", "meshyretexturenode"}:
+        usd = 0.572
+    elif normalized in _FLUX3_CLASS_TYPES:
+        usd = _estimate_flux3_video_usd(inputs)
+    elif normalized in _GPT_IMAGE_CLASS_TYPES:
+        usd = _estimate_gpt_image_usd(class_type, inputs)
+    elif normalized in _SEEDANCE_CLASS_TYPES:
+        usd = _estimate_seedance_usd(inputs)
+    elif normalized in _GEMINI_IMAGE_CLASS_TYPES:
+        usd = _estimate_gemini_image_usd(class_type, inputs, when=when)
 
     return round(max(0.0, usd) * CREDITS_PER_USD, 4)
 
@@ -1041,6 +1361,14 @@ def _extract_duration(inputs: dict[str, Any], class_type: str = "") -> float:
         duration = _kling_duration(inputs, 0.0)
         if duration > 0:
             return duration
+    elif normalized in _SEEDANCE_CLASS_TYPES:
+        # Seedance keeps duration inside the "model" dynamic combo, which the
+        # flat DURATION_KEYS lookup below cannot see. Without this the caller
+        # falls back to execution wall-clock, and a 666s job was billed as 666
+        # seconds of video.
+        duration = _seedance_duration(inputs, 0.0)
+        if duration > 0:
+            return duration
     return max(0.0, _safe_float(_input_value(inputs, DURATION_KEYS, 0.0), 0.0))
 
 
@@ -1097,6 +1425,7 @@ def _match_pricing_entry(
 def _find_partner_nodes(
     prompt: dict[str, Any],
     title_map: dict[str, str] | None = None,
+    when: Any = None,
 ) -> dict[str, dict[str, Any]]:
     pricing_table = load_pricing_table()
     detected: dict[str, dict[str, Any]] = {}
@@ -1135,7 +1464,7 @@ def _find_partner_nodes(
             # display name.
             partner_name = str(catalog_entry.get("display_name") or partner_name)
 
-        fallback_credits = _estimate_price_badge_credits(class_type, inputs, prompt)
+        fallback_credits = _estimate_price_badge_credits(class_type, inputs, prompt, when=when)
         if fallback_credits <= 0:
             fallback_credits = _catalog_fallback_credits(catalog_entry, inputs)
 
@@ -1598,6 +1927,13 @@ class AutomaticCreditTracker:
                     input_summary=str(detected.get("input_summary", "")),
                     source="runtime_price",
                     dedupe_key=dedupe_key,
+                    pricing_status=pricing_rules.PRICING_PRICED,
+                    # A runtime price only exists because the provider quoted one,
+                    # which means the call went out. True even when the workflow
+                    # later failed -- that is the whole point of taking this branch
+                    # before the error check.
+                    billing_state=pricing_rules.BILLING_CONFIRMED,
+                    pricing_rule="runtime_price",
                 )
             else:
                 fallback_credits = _safe_float(detected.get("fallback_credits"), 0.0)
@@ -1606,6 +1942,25 @@ class AutomaticCreditTracker:
                     self.logged_nodes.add(key)
                     return False
                 if effective_status not in NODE_RESULT_STATUSES and effective_status != "result_confirmed":
+                    # The node did not finish. That does NOT mean it was free: a
+                    # workflow can call a paid API, get an image back, and fall over
+                    # on the next node, and the provider still bills us. Matching
+                    # August's 284 failed rows against official billing found 109 of
+                    # them charged, worth $71.68 -- so booking zero was wrong 38% of
+                    # the time, and booking full cost would have been wrong the other
+                    # 62%.
+                    #
+                    # Neither guess, then. The provisional cost is parked in
+                    # unconfirmed_credits where reports can show it separately, and
+                    # estimated_credits stays 0 so confirmed totals do not move on a
+                    # maybe. reconcile_official settles it against the provider's own
+                    # billing feed: a matching event promotes the row to
+                    # confirmed_billed at the real price, and a clean window with no
+                    # event demotes it to confirmed_unbilled at a true zero.
+                    #
+                    # A run whose price ComfyUI already reported never reaches here --
+                    # the runtime_price branch above takes it, error or not, because a
+                    # price means the call definitely happened.
                     record = log_credit_usage_with_estimate(
                         project_name=metadata["project_name"],
                         user_name=metadata["user_name"],
@@ -1616,7 +1971,11 @@ class AutomaticCreditTracker:
                         duration_seconds=duration_seconds,
                         resolution=str(detected["resolution"]),
                         estimated_credits=0.0,
-                        notes=f"{notes}; excluded from spend estimate because execution did not complete",
+                        notes=(
+                            f"{notes}; execution did not complete, so the provider may or may not have "
+                            f"billed it; provisional cost {fallback_credits:g} credits held as unconfirmed "
+                            "pending reconciliation against official usage"
+                        ),
                         prompt_id=prompt_id,
                         node_id=node_id,
                         node_class_type=str(detected["class_type"]),
@@ -1625,6 +1984,13 @@ class AutomaticCreditTracker:
                         input_summary=str(detected.get("input_summary", "")),
                         source="prompt_scan_error",
                         dedupe_key=dedupe_key,
+                        pricing_status=(
+                            pricing_rules.PRICING_PRICED
+                            if fallback_credits > 0
+                            else pricing_rules.PRICING_UNKNOWN
+                        ),
+                        billing_state=pricing_rules.BILLING_UNCONFIRMED,
+                        unconfirmed_credits=fallback_credits,
                     )
                 elif fallback_credits > 0:
                     record = log_credit_usage_with_estimate(
@@ -1646,6 +2012,8 @@ class AutomaticCreditTracker:
                         input_summary=str(detected.get("input_summary", "")),
                         source="prompt_scan_result_confirmed" if effective_status == "result_confirmed" else "prompt_scan_price_badge",
                         dedupe_key=dedupe_key,
+                        pricing_status=pricing_rules.PRICING_PRICED,
+                        pricing_rule=f"estimator:{detected['class_type']}",
                     )
                 else:
                     record = log_credit_usage(
@@ -1672,7 +2040,7 @@ class AutomaticCreditTracker:
             # run whose cost nobody captured -- and at INFO, in among every
             # successful row, that reads as routine. Said plainly and at WARNING so
             # the difference is legible in a log nobody reads closely.
-            if record.estimated_credits <= 0 and record.pricing_mode != "execution_error_unconfirmed":
+            if record.pricing_status == pricing_rules.PRICING_UNKNOWN:
                 LOGGER.warning(
                     "No price captured for %s (node %s, prompt %s, mode %r). The run still cost money; "
                     "this row records none of it.",

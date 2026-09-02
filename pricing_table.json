@@ -1,36 +1,114 @@
 {
+  "_README": {
+    "pricing_mode": "free",
+    "notes": "Rates are credits (211 credits = 1 USD) and are measured from official_usage_events, not scraped from price pages -- each entry names the sample it came from. An entry may carry a `prices` list of effective-dated slices instead of a flat `credits`; see pricing_rules.py. A slice may override `pricing_mode` too, because Seedance genuinely changed billing shape. Slices record PROVIDER price changes only -- never the date we noticed a mistake, or recalculating history would just reproduce the old error. `manual` means detection-only: the rate lives in an auto_tracker estimator and a run the estimator cannot price is UNKNOWN, not free. `free` is the only mode that means a real zero."
+  },
   "Nano Banana": {
     "pricing_mode": "fixed_per_run",
-    "credits": 14.7,
-    "auto_detect_class_types": [
-      "GeminiImageNode",
-      "GeminiImage2Node",
-      "GeminiNanoBanana2"
-    ]
+    "prices": [
+      { "effective_from": "2026-01-01", "effective_to": "2026-08-07", "credits": 19.94 },
+      { "effective_from": "2026-08-08", "credits": 25.05 }
+    ],
+    "auto_detect_class_types": ["GeminiNanoBanana2", "GeminiNanoBanana2V2"],
+    "notes": "gemini-3.1-flash-image. Fallback only: auto_tracker prices this per run by resolution (_estimate_gemini_image_usd), which is materially better because 1K/2K/4K differ by 2.2x. This flat rate is the volume-weighted mean across resolutions and is what remains when the resolution widget is unreadable -- 19.94 over 1581 pre-change events, 25.05 over 2788 after. Vertex raised Gemini image prices ~15-20% on 2026-08-08 (last old-price event 08-07, first new 08-10); see the slices. WAS a single 14.7 for every Gemini node, which was in fact the pre-change flash-1K rate applied to Pro and 4K alike -- the single largest cause of the August under-report."
+  },
+  "Nano Banana Pro": {
+    "pricing_mode": "fixed_per_run",
+    "prices": [
+      { "effective_from": "2026-01-01", "effective_to": "2026-08-07", "credits": 29.43 },
+      { "effective_from": "2026-08-08", "credits": 35.81 }
+    ],
+    "auto_detect_class_types": ["GeminiImage2Node"],
+    "notes": "gemini-3-pro-image. 29.43 over 143 pre-change events, 35.81 over 1259 after. GeminiImage2Node can run either 3 Pro or Nano Banana 2, so the estimator keys on the model widget rather than the node; this entry is the fallback for when that widget is unreadable, and Pro is the safer assumption for this node. Until 2026-08-26 this node was matched by the 'Nano Banana' entry and booked at the Flash rate -- 1159 August runs at 14.7 against a true ~35."
+  },
+  "Gemini Image (2.5 Flash)": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 8.27,
+    "auto_detect_class_types": ["GeminiImageNode"],
+    "notes": "gemini-2.5-flash-image legacy node. 8.275 over 85 official events, sd 0.00013: output is always 1290 tokens so the rate is genuinely flat. No traffic since July, so no post-2026-08-08 sample exists and no slice is claimed; if this node comes back, re-measure before trusting it."
+  },
+  "GPT Image": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 55.09,
+    "auto_detect_class_types": ["OpenAIGPTImage1", "OpenAIGPTImage2", "OpenAIGPTImageNode"],
+    "notes": "openai gpt-image-2. Fallback only: auto_tracker prices this per run by resolution (_estimate_gpt_image_usd), which matters because 'auto' averages 0.195 and 3840x2160 averages 0.450. 55.09 credits = the 0.26111 mean over 465 August official events. This node had NO pricing rule at all before now: it was priced only by the runtime-price header ComfyUI sends, and when that header stopped arriving on 2026-08-06 the runs fell straight through to pricing_mode 'unknown' and booked 0 -- 66 August runs, about $17, silently free. The rule is the belt to the header's braces."
+  },
+  "GPT Image (V2 node)": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 3.69,
+    "auto_detect_class_types": ["OpenAIGPTImageNodeV2"],
+    "notes": "openai gpt-image-2 via the V2 node, which bills roughly 15x lower than OpenAIGPTImage1 (0.0175 mean over 74 exactly-priced runs vs 0.195-0.450). Separate entry rather than an alias so the two cannot be averaged together."
+  },
+  "Flux 3 Video": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 450.9,
+    "auto_detect_class_types": ["Flux3ImageToVideoNode", "Flux3TextToVideoNode", "Flux3VideoNode"],
+    "notes": "bfl flux-3-video. Fallback only (450.90 = the 2.13696 mean over 16 August events); the real price is per second of OUTPUT video and the duration widget is on the node, so _estimate_flux3_video_usd charges 0.2431/s at 720p and 0.4147/s at 1080p. Those two rates reproduce all 16 August official events to the cent (5s/7s/10s at the two resolutions give exactly 1.2155, 1.7017, 2.0735, 2.9029, 4.1470), and they are the same rates the Momi app already uses in creditEstimator.ts. Previously absent entirely: BFL billed $34.19 in August against $0.00 tracked."
+  },
+  "Hunyuan3D: Image(s) to Model": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 172.32,
+    "auto_detect_class_types": ["TencentImageToModelNode", "TencentTextToModelNode"],
+    "notes": "tencent hunyuan/3d-pro. Fallback only (172.32 = the 0.8167 mean over 30 August events): _estimate_hunyuan_3d_model_usd resolves the three observed tiers exactly -- 0.70 without multi_view (12 August events, all 0.70), 0.90 with it (16 events), 1.10 with multi_view AND custom_face_count (1 event). Rate held flat July to August. Entry name matches the catalog display name so report labels stay stable. Was fixed_per_run 171.37, a mean across tiers, and before 2026-08-26 was absent, which is why 27 of August's 29 runs booked 0."
+  },
+  "Hunyuan3D: Part Completion": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 126.6,
+    "auto_detect_class_types": ["Tencent3DPartNode"],
+    "notes": "tencent hunyuan/3d-part. 0.60 USD, the single August official event at this endpoint. Low confidence on n=1; re-measure once there is volume. Previously unpriced -- both August runs booked 0."
+  },
+  "Meshy: Image to Model": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 328.95,
+    "auto_detect_class_types": ["MeshyImageToModelNode"],
+    "notes": "meshy image-to-3d. 328.95 credits = 1.559 USD, the blend of the two API generations in the proportion August used them: 1.716 on meshy_v2 (16 events) and 1.20 on the v1 meshy API (7). Blended rather than split because nothing on the node says which generation a run will take -- api_name in official_usage_events is the only place the two are distinguishable. Was 282.23, an older blend that predated the v2 rate."
+  },
+  "Meshy: Multi-Image to Model": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 273.88,
+    "auto_detect_class_types": ["MeshyMultiImageToModelNode"],
+    "notes": "meshy multi-image-to-3d. 273.88 credits = 1.298 USD, blending 1.716 on meshy_v2 (10 August events) with 0.60 on v1 (6). Same reasoning as the single-image entry."
+  },
+  "Meshy: Rig Model": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 60.35,
+    "auto_detect_class_types": ["MeshyRigModelNode"],
+    "notes": "meshy_v2 rigging = 0.286 USD, flat across all 4 August events."
+  },
+  "Meshy: Retexture": {
+    "pricing_mode": "fixed_per_run",
+    "credits": 120.69,
+    "auto_detect_class_types": ["MeshyTextureNode", "MeshyRetextureNode"],
+    "notes": "meshy_v2 retexture = 0.572 USD (n=1 August; the v1 API bills 0.40 for the same endpoint). Previously unpriced: 9 August MeshyTextureNode runs booked 0.80 total against a real cost nearer 5.15. Low confidence on n=1."
+  },
+  "Meshy: Refine": {
+    "pricing_mode": "manual",
+    "auto_detect_class_types": ["MeshyRefineNode"],
+    "notes": "meshy refine. Detection-only and deliberately unpriced: the single August run errored before billing, so there is no official event to measure against and any number here would be invented. Surfaces as pricing_status=unknown, which is the honest answer, and will price itself the moment one completes."
   },
   "Seedance 2.0": {
-    "pricing_mode": "per_second",
-    "credits_per_second": 20,
+    "pricing_mode": "fixed_per_run",
+    "credits": 671.73,
     "auto_detect_class_types": [
       "ByteDance2TextToVideoNode",
       "ByteDance2FirstLastFrameNode",
-      "ByteDance2ReferenceNode"
-    ]
+      "ByteDance2ReferenceNode",
+      "ByteDance2ReferenceNodeV2"
+    ],
+    "notes": "byteplus dreamina-seedance. Fallback only: auto_tracker prices these per second of OUTPUT video by variant and resolution (_estimate_seedance_usd), reproducing official billing exactly for 2.0 and within 0.44% for 2.5. This flat rate is what remains for variants with no fitted rate (2.0 Fast/Mini); 671.73 is the 30-day volume-weighted mean over 313 official events. WAS per_second x20, which multiplied EXECUTION WALL-CLOCK rather than output duration: a 666s job booked 13331 credits against a true ~570, and 8 August rows still carry 136.70 USD between them on that basis. No effective-dated slice preserves that rate, deliberately -- it was our arithmetic error, not a BytePlus price, and dating it would only reproduce it on every recalculation."
   },
   "Image API Example": {
     "pricing_mode": "per_output",
     "credits_per_output": 10,
-    "auto_detect_class_types": [
-      "ImageAPIExample"
-    ]
+    "auto_detect_class_types": ["ImageAPIExample"]
   },
   "Unknown Node": {
     "pricing_mode": "manual",
     "credits": 0
   },
   "Kling": {
-    "pricing_mode": "manual",
-    "credits": 0,
+    "pricing_mode": "fixed_per_run",
+    "credits": 220.4,
     "auto_detect_class_types": [
       "KlingTextToVideoNode",
       "KlingOmniProTextToVideoNode",
@@ -66,16 +144,14 @@
       "Kling 3.0 First-Last-Frame to Video",
       "Kling 2.6 Image(First Frame) to Video with Audio",
       "KlingAvatarNode"
-    ]
+    ],
+    "notes": "Fallback only. Every Kling class is priced per second of video by _estimate_price_badge_credits, which reconciles to within 0.1% of the August invoice and is always what runs live. 220.40 credits = the 1.0445 mean over 1196 August events, and exists for one narrow case: re-pricing a historical row, where the video duration the estimator needs is no longer on the row and its 5-second default would be a guess wearing a precise number. Was pricing_mode manual, which made those rows report unknown instead."
   },
   "Veo": {
-    "pricing_mode": "manual",
-    "credits": 0,
-    "auto_detect_class_types": [
-      "VeoVideoGenerationNode",
-      "Veo3VideoGenerationNode",
-      "Veo3FirstLastFrameNode"
-    ]
+    "pricing_mode": "fixed_per_run",
+    "credits": 274.3,
+    "auto_detect_class_types": ["VeoVideoGenerationNode", "Veo3VideoGenerationNode", "Veo3FirstLastFrameNode"],
+    "notes": "Fallback only; priced live by _estimate_veo_usd, which matched the August invoice exactly ($10.40 on both sides). 274.30 credits = the 1.30 mean over 8 August events, for re-pricing a row whose duration widget is gone."
   },
   "Runway": {
     "pricing_mode": "manual",
@@ -85,6 +161,7 @@
       "RunwayImageToVideoNodeGen4",
       "RunwayFirstLastFrameNode",
       "RunwayTextToImageNode"
-    ]
+    ],
+    "notes": "Detection-only. No Runway traffic in the reconciled window, so no rate has been measured; runs report unknown until one bills."
   }
 }

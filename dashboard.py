@@ -1354,7 +1354,22 @@ def _summary_payload(params: dict[str, str]) -> dict[str, Any]:
                 ROUND(COALESCE(SUM(quantity), 0), 4) AS total_quantity,
                 ROUND(COALESCE(SUM(duration_seconds), 0), 4) AS total_duration_seconds,
                 ROUND(COALESCE(SUM(estimated_credits), 0), 4) AS total_estimated_credits,
-                ROUND(COALESCE(SUM(estimated_usd), 0), 4) AS total_estimated_usd
+                ROUND(COALESCE(SUM(estimated_usd), 0), 4) AS total_estimated_usd,
+                -- How much of the total above is actually known.
+                --
+                -- estimated_usd alone cannot distinguish a free run from one whose
+                -- price nothing could work out, and reporting the second as the
+                -- first is how 66 gpt-image runs vanished from August. These three
+                -- counts keep the difference visible: runs_cost_unknown is spend we
+                -- know happened and cannot value, runs_known_zero genuinely cost
+                -- nothing, and unconfirmed_usd is what failed runs would have cost
+                -- if the provider billed them, deliberately held OUT of the total.
+                SUM(CASE WHEN pricing_status = 'unknown' THEN 1 ELSE 0 END) AS runs_cost_unknown,
+                SUM(CASE WHEN pricing_status = 'known_zero' THEN 1 ELSE 0 END) AS runs_known_zero,
+                SUM(CASE WHEN billing_state = 'unconfirmed' THEN 1 ELSE 0 END) AS runs_unconfirmed,
+                ROUND(COALESCE(SUM(CASE WHEN billing_state = 'unconfirmed'
+                                        THEN unconfirmed_credits ELSE 0 END), 0) / 211.0, 4)
+                    AS unconfirmed_usd
             FROM credit_usage
             {where_sql}
             """,
