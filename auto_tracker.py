@@ -93,6 +93,7 @@ SUMMARY_KEYS = (
     "model_name",
     "model_id",
     "resolution",
+    "quality",
     "model.resolution",
     "model.aspect_ratio",
     "duration",

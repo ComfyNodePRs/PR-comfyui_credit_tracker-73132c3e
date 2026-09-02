@@ -171,6 +171,20 @@ class GptImagePricing(unittest.TestCase):
         """The regression that started this: never silently zero."""
         self.assertGreater(usd("OpenAIGPTImage1", {"resolution": "1536x2048"}), 0.0)
 
+    def test_quality_is_kept_in_usage_metadata(self):
+        summary = json.loads(
+            at._extract_input_summary(
+                {
+                    "model": "gpt-image-2",
+                    "size": "Custom",
+                    "quality": "medium",
+                    "prompt": "private prompt text",
+                }
+            )
+        )
+        self.assertEqual(summary["quality"], "medium")
+        self.assertNotIn("prompt", summary)
+
     def test_table_entry_exists_as_a_backstop(self):
         """The header can stop arriving again. A rule must survive it."""
         resolved = db.calculate_price("GPT Image", 1, 0, as_of=AUG, class_type="OpenAIGPTImage1")
